@@ -15,7 +15,9 @@ void print_int(int x) {
   };
 
   /* YOUR CODE START HERE */
-
+  for (int i = 31; i >= 0; i--) {
+    output[31 - i] = ((x >> i) & 1) ? '1' : '0';
+  }
   /* YOUR CODE END HERE */
 
   printf("%s\n", output);
@@ -28,7 +30,9 @@ void print_long(long x) {
   };
 
   /* YOUR CODE START HERE */
-
+  for (int i = 63; i >= 0; i--) {
+    output[63 - i] = ((x >> i) & 1) ? '1' : '0';
+  }
   /* YOUR CODE END HERE */
 
   printf("%s\n", output);
@@ -40,7 +44,10 @@ void print_float(float x) {
       0,
   };
   /* YOUR CODE START HERE */
-
+  unsigned int bits = *(unsigned int *)&x;  // float을 unsigned int로 해석
+  for (int i = 31; i >= 0; i--) {
+    output[31 - i] = ((bits >> i) & 1) ? '1' : '0';
+  }
   /* YOUR CODE END HERE */
 
   printf("%s\n", output);
@@ -53,14 +60,17 @@ void print_double(double x) {
   };
 
   /* YOUR CODE START HERE */
-
+  unsigned long long bits =
+      *(unsigned long long *)&x;  // double을 64비트 정수로 해석
+  for (int i = 63; i >= 0; i--) {
+    output[63 - i] = ((bits >> i) & 1) ? '1' : '0';
+  }
   /* YOUR CODE END HERE */
   printf("%s\n", output);
 }
 
 int main(int argc, char **argv) {
-  if (argc != 3)
-    fallback_print_usage();
+  if (argc != 3) fallback_print_usage();
   if (strcmp(argv[1], "int") == 0) {
     print_int(atoi(argv[2]));
   } else if (strcmp(argv[1], "long") == 0) {
