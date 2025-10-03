@@ -28,7 +28,6 @@ static void *matmul_kernel(void *arg) {
   int num_threads = (*input).num_threads;
   int rank = (*input).rank;
 
-  // todo: Fill here
   int BM, BN, BK;
   BM = BN = BK = 64;
 
