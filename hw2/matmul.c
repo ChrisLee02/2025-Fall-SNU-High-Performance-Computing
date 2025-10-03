@@ -51,10 +51,49 @@ static void *matmul_kernel(void *arg) {
 
     for (int i = ii; i < i_end; i++) {
       for (int j = jj; j < j_end; j++) {
-        float sum = 0.0f;
-        for (int kk = 0; kk < K; kk++) {
-          sum += A[i * K + kk] * B_T[j * K + kk];
+        /*
+            m, mm = multimedia (used in graphics applications firstly)
+            ps = packed single-precision
+        */
+
+        // set acc vector to zero
+        __m256 acc = _mm256_setzero_ps();
+        int k = 0;
+        // handle 8 elements at a time
+        for (; k + 7 < K; k += 8) {
+          // load A[i, k:k+7], B_T[j, k:k+7] with unaligned option
+          __m256 a = _mm256_loadu_ps(&A[i * K + k]);
+          __m256 b = _mm256_loadu_ps(&B_T[j * K + k]);
+          // acc += a * b, using FMA unit
+          acc = _mm256_fmadd_ps(a, b, acc);
         }
+        // lo -> lower 128 bits, hi -> upper 128 bits
+        __m128 lo =
+            _mm256_castps256_ps128(acc);  // not copy, just cast to __m128
+        __m128 hi =
+            _mm256_extractf128_ps(acc, 1);  // copy upper 128 bits to new __m128
+
+        // sum128 = [acc0+acc4, acc1+acc5, acc2+acc6, acc3+acc7]
+        __m128 sum128 = _mm_add_ps(lo, hi);
+
+        // a = [a0, a1, a2, a3]
+        // hadd(a, a) = [a0+a1, a2+a3, a0+a1, a2+a3],
+        sum128 = _mm_hadd_ps(sum128, sum128);
+
+        // hadd(a, a) = [a0+a1+a2+a3, a0+a1+a2+a3, a0+a1+a2+a3, a0+a1+a2+a3]
+        // = [acc0+...+acc7, acc0+...+acc7, acc0+...+acc7, acc0+...+acc7]
+        sum128 = _mm_hadd_ps(sum128, sum128);
+
+        // store the lower 32 bits of sum128 to sum
+        // ss = scalar single-precision
+        float sum;
+        _mm_store_ss(&sum, sum128);
+
+        // add remain 1~7 elements to sum manually
+        for (; k < K; k++) {
+          sum += A[i * K + k] * B_T[j * K + k];
+        }
+
         C[i * N + j] = sum;
       }
     }
@@ -71,6 +110,7 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K,
     exit(EXIT_FAILURE);
   }
 
+  // use B_T (N x K) instead of B (K x N) for better locality and vectorization
   float *B_T = (float *)malloc(sizeof(float) * N * K);
   if (B_T == NULL) {
     fprintf(stderr, "malloc failed\n");
