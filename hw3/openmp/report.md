@@ -111,13 +111,24 @@
 - L2 - 1MB (per core)
 - L3 - 22MB (per socket)
 
+Footprint = 4*(BN * BM + BN * BK + BM * BK)
+
+Footprint = cache size * 70%에서 캐시 포화로 인해 성능 변곡점이 올 것이므로 이를 통해 역산 가능
+
 L1
 ![alt text](image-5.png)
 ![alt text](image-6.png)
+BK = 72에서 변곡점이 발견됨.  
+4KB + 0.25KB * BK = 22KB, 32KB의 70%, L1 사이즈가 32KB라고 추산   
 
 L2
 ![alt text](image-7.png)
 ![alt text](image-8.png)
+
+마찬가지로
+1MB의 70~80% 수준의 footprint에서 변곡점이 발견됨.
+L2 사이즈가 1MB라고 추산 
+
 
 L3
 
