@@ -110,3 +110,14 @@
 - L1 data - 32KB (per core)
 - L2 - 1MB (per core)
 - L3 - 22MB (per socket)
+
+L1
+![alt text](image-5.png)
+![alt text](image-6.png)
+
+L2
+![alt text](image-7.png)
+![alt text](image-8.png)
+
+L3
+

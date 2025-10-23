@@ -7,7 +7,7 @@
 #include "matmul.h"
 #include "util.h"
 
-static void print_help(const char *prog_name) {
+static void print_help(const char* prog_name) {
   printf("Usage: %s [-pvh] [-t num_threads] [-n num_iterations] M N K\n",
          prog_name);
   printf("Options:\n");
@@ -27,48 +27,61 @@ static bool validation = false;
 static int M = 8;
 static int N = 8;
 static int K = 8;
+static int BM = 128;
+static int BN = 128;
+static int BK = 128;
 static int num_threads = 1;
 static int num_iterations = 1;
 
-static void parse_opt(int argc, char **argv) {
+static void parse_opt(int argc, char** argv) {
   int c;
-  while ((c = getopt(argc, argv, "pvht:n:m:")) != -1) {
+  while ((c = getopt(argc, argv, "pvht:n:m:M:N:K:")) != -1) {
     switch (c) {
-    case 'p':
-      print_data = true;
-      break;
-    case 'v':
-      validation = true;
-      break;
-    case 'n':
-      num_iterations = atoi(optarg);
-      break;
-    case 't':
-      num_threads = atoi(optarg);
-      break;
-    case 'h':
-    default:
-      print_help(argv[0]);
-      exit(0);
+      case 'p':
+        print_data = true;
+        break;
+      case 'v':
+        validation = true;
+        break;
+      case 'n':
+        num_iterations = atoi(optarg);
+        break;
+      case 't':
+        num_threads = atoi(optarg);
+        break;
+      case 'M':
+        BM = atoi(optarg);
+        break;
+      case 'N':
+        BN = atoi(optarg);
+        break;
+      case 'K':
+        BK = atoi(optarg);
+        break;
+      case 'h':
+      default:
+        print_help(argv[0]);
+        exit(0);
     }
   }
   for (int i = optind, j = 0; i < argc; ++i, ++j) {
     switch (j) {
-    case 0:
-      M = atoi(argv[i]);
-      break;
-    case 1:
-      N = atoi(argv[i]);
-      break;
-    case 2:
-      K = atoi(argv[i]);
-      break;
-    default:
-      break;
+      case 0:
+        M = atoi(argv[i]);
+        break;
+      case 1:
+        N = atoi(argv[i]);
+        break;
+      case 2:
+        K = atoi(argv[i]);
+        break;
+      default:
+        break;
     }
   }
   printf("Options:\n");
   printf("  Problem size: M = %d, N = %d, K = %d\n", M, N, K);
+  printf(" Block size: BM = %d, BN = %d, BK = %d\n", BM, BN, BK);
   printf("  Number of threads: %d\n", num_threads);
   printf("  Number of iterations: %d\n", num_iterations);
   printf("  Print matrix: %s\n", print_data ? "on" : "off");
@@ -76,7 +89,7 @@ static void parse_opt(int argc, char **argv) {
   printf("\n");
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char** argv) {
   parse_opt(argc, argv);
 
   printf("Initializing... ");
@@ -99,7 +112,7 @@ int main(int argc, char **argv) {
 
   // WARMUP
   zero_mat(C, M, N);
-  matmul(A, B, C, M, N, K, num_threads);
+  matmul(A, B, C, M, N, K, BM, BN, BK, num_threads);
 
   double elapsed_time_sum = 0;
   for (int i = 0; i < num_iterations; ++i) {
@@ -108,7 +121,7 @@ int main(int argc, char **argv) {
     zero_mat(C, M, N);
 
     timer_start(0);
-    matmul(A, B, C, M, N, K, num_threads);
+    matmul(A, B, C, M, N, K, BM, BN, BK, num_threads);
 
     double elapsed_time = timer_stop(0);
     printf("%f sec\n", elapsed_time);

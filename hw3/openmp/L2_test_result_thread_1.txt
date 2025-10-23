@@ -1,0 +1,775 @@
+Running with block size BK=32
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 32
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=32
+Calculating...(iter=0) BM=256, BN=256, BK=32
+0.859509 sec
+Calculating...(iter=1) BM=256, BN=256, BK=32
+0.859004 sec
+Calculating...(iter=2) BM=256, BN=256, BK=32
+0.867043 sec
+Calculating...(iter=3) BM=256, BN=256, BK=32
+0.860642 sec
+Calculating...(iter=4) BM=256, BN=256, BK=32
+0.858892 sec
+Validating...
+Result: VALID
+Avg. time: 0.861018 sec
+Avg. throughput: 19.952971 GFLOPS
+Running with block size BK=48
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 48
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=48
+Calculating...(iter=0) BM=256, BN=256, BK=48
+0.911684 sec
+Calculating...(iter=1) BM=256, BN=256, BK=48
+0.910291 sec
+Calculating...(iter=2) BM=256, BN=256, BK=48
+0.910036 sec
+Calculating...(iter=3) BM=256, BN=256, BK=48
+0.913465 sec
+Calculating...(iter=4) BM=256, BN=256, BK=48
+0.909775 sec
+Validating...
+Result: VALID
+Avg. time: 0.911050 sec
+Avg. throughput: 18.857218 GFLOPS
+Running with block size BK=64
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 64
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=64
+Calculating...(iter=0) BM=256, BN=256, BK=64
+0.912682 sec
+Calculating...(iter=1) BM=256, BN=256, BK=64
+0.913568 sec
+Calculating...(iter=2) BM=256, BN=256, BK=64
+0.921059 sec
+Calculating...(iter=3) BM=256, BN=256, BK=64
+0.914660 sec
+Calculating...(iter=4) BM=256, BN=256, BK=64
+0.913099 sec
+Validating...
+Result: VALID
+Avg. time: 0.915014 sec
+Avg. throughput: 18.775534 GFLOPS
+Running with block size BK=80
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 80
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=80
+Calculating...(iter=0) BM=256, BN=256, BK=80
+0.917100 sec
+Calculating...(iter=1) BM=256, BN=256, BK=80
+0.917618 sec
+Calculating...(iter=2) BM=256, BN=256, BK=80
+0.930641 sec
+Calculating...(iter=3) BM=256, BN=256, BK=80
+0.918448 sec
+Calculating...(iter=4) BM=256, BN=256, BK=80
+0.917684 sec
+Validating...
+Result: VALID
+Avg. time: 0.920298 sec
+Avg. throughput: 18.667723 GFLOPS
+Running with block size BK=96
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 96
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=96
+Calculating...(iter=0) BM=256, BN=256, BK=96
+0.914343 sec
+Calculating...(iter=1) BM=256, BN=256, BK=96
+0.914245 sec
+Calculating...(iter=2) BM=256, BN=256, BK=96
+0.925604 sec
+Calculating...(iter=3) BM=256, BN=256, BK=96
+0.914488 sec
+Calculating...(iter=4) BM=256, BN=256, BK=96
+0.915280 sec
+Validating...
+Result: VALID
+Avg. time: 0.916792 sec
+Avg. throughput: 18.739119 GFLOPS
+Running with block size BK=112
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 112
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=112
+Calculating...(iter=0) BM=256, BN=256, BK=112
+0.931904 sec
+Calculating...(iter=1) BM=256, BN=256, BK=112
+0.933172 sec
+Calculating...(iter=2) BM=256, BN=256, BK=112
+0.941323 sec
+Calculating...(iter=3) BM=256, BN=256, BK=112
+0.932530 sec
+Calculating...(iter=4) BM=256, BN=256, BK=112
+0.932708 sec
+Validating...
+Result: VALID
+Avg. time: 0.934328 sec
+Avg. throughput: 18.387415 GFLOPS
+Running with block size BK=128
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 128
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=128
+Calculating...(iter=0) BM=256, BN=256, BK=128
+0.917733 sec
+Calculating...(iter=1) BM=256, BN=256, BK=128
+0.918397 sec
+Calculating...(iter=2) BM=256, BN=256, BK=128
+0.927594 sec
+Calculating...(iter=3) BM=256, BN=256, BK=128
+0.917926 sec
+Calculating...(iter=4) BM=256, BN=256, BK=128
+0.922279 sec
+Validating...
+Result: VALID
+Avg. time: 0.920786 sec
+Avg. throughput: 18.657835 GFLOPS
+Running with block size BK=144
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 144
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=144
+Calculating...(iter=0) BM=256, BN=256, BK=144
+0.929888 sec
+Calculating...(iter=1) BM=256, BN=256, BK=144
+0.930059 sec
+Calculating...(iter=2) BM=256, BN=256, BK=144
+0.941727 sec
+Calculating...(iter=3) BM=256, BN=256, BK=144
+0.929281 sec
+Calculating...(iter=4) BM=256, BN=256, BK=144
+0.929056 sec
+Validating...
+Result: VALID
+Avg. time: 0.932002 sec
+Avg. throughput: 18.433293 GFLOPS
+Running with block size BK=160
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 160
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=160
+Calculating...(iter=0) BM=256, BN=256, BK=160
+0.940762 sec
+Calculating...(iter=1) BM=256, BN=256, BK=160
+0.941661 sec
+Calculating...(iter=2) BM=256, BN=256, BK=160
+0.951707 sec
+Calculating...(iter=3) BM=256, BN=256, BK=160
+0.943439 sec
+Calculating...(iter=4) BM=256, BN=256, BK=160
+0.940854 sec
+Validating...
+Result: VALID
+Avg. time: 0.943685 sec
+Avg. throughput: 18.205097 GFLOPS
+Running with block size BK=176
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 176
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=176
+Calculating...(iter=0) BM=256, BN=256, BK=176
+0.940360 sec
+Calculating...(iter=1) BM=256, BN=256, BK=176
+0.940073 sec
+Calculating...(iter=2) BM=256, BN=256, BK=176
+0.949732 sec
+Calculating...(iter=3) BM=256, BN=256, BK=176
+0.941278 sec
+Calculating...(iter=4) BM=256, BN=256, BK=176
+0.940790 sec
+Validating...
+Result: VALID
+Avg. time: 0.942447 sec
+Avg. throughput: 18.229012 GFLOPS
+Running with block size BK=192
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 192
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=192
+Calculating...(iter=0) BM=256, BN=256, BK=192
+0.946222 sec
+Calculating...(iter=1) BM=256, BN=256, BK=192
+0.945672 sec
+Calculating...(iter=2) BM=256, BN=256, BK=192
+0.951950 sec
+Calculating...(iter=3) BM=256, BN=256, BK=192
+0.947135 sec
+Calculating...(iter=4) BM=256, BN=256, BK=192
+0.946762 sec
+Validating...
+Result: VALID
+Avg. time: 0.947548 sec
+Avg. throughput: 18.130869 GFLOPS
+Running with block size BK=208
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 208
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=208
+Calculating...(iter=0) BM=256, BN=256, BK=208
+0.989674 sec
+Calculating...(iter=1) BM=256, BN=256, BK=208
+0.989195 sec
+Calculating...(iter=2) BM=256, BN=256, BK=208
+0.997764 sec
+Calculating...(iter=3) BM=256, BN=256, BK=208
+0.988844 sec
+Calculating...(iter=4) BM=256, BN=256, BK=208
+0.989334 sec
+Validating...
+Result: VALID
+Avg. time: 0.990962 sec
+Avg. throughput: 17.336554 GFLOPS
+Running with block size BK=224
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 224
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=224
+Calculating...(iter=0) BM=256, BN=256, BK=224
+1.045634 sec
+Calculating...(iter=1) BM=256, BN=256, BK=224
+1.055359 sec
+Calculating...(iter=2) BM=256, BN=256, BK=224
+1.045409 sec
+Calculating...(iter=3) BM=256, BN=256, BK=224
+1.045385 sec
+Calculating...(iter=4) BM=256, BN=256, BK=224
+1.045417 sec
+Validating...
+Result: VALID
+Avg. time: 1.047441 sec
+Avg. throughput: 16.401757 GFLOPS
+Running with block size BK=240
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 240
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=240
+Calculating...(iter=0) BM=256, BN=256, BK=240
+1.033687 sec
+Calculating...(iter=1) BM=256, BN=256, BK=240
+1.033270 sec
+Calculating...(iter=2) BM=256, BN=256, BK=240
+1.042775 sec
+Calculating...(iter=3) BM=256, BN=256, BK=240
+1.035997 sec
+Calculating...(iter=4) BM=256, BN=256, BK=240
+1.033455 sec
+Validating...
+Result: VALID
+Avg. time: 1.035837 sec
+Avg. throughput: 16.585498 GFLOPS
+Running with block size BK=256
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 256
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=256
+Calculating...(iter=0) BM=256, BN=256, BK=256
+1.147829 sec
+Calculating...(iter=1) BM=256, BN=256, BK=256
+1.147866 sec
+Calculating...(iter=2) BM=256, BN=256, BK=256
+1.156344 sec
+Calculating...(iter=3) BM=256, BN=256, BK=256
+1.146553 sec
+Calculating...(iter=4) BM=256, BN=256, BK=256
+1.147768 sec
+Validating...
+Result: VALID
+Avg. time: 1.149272 sec
+Avg. throughput: 14.948479 GFLOPS
+Running with block size BK=272
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 272
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=272
+Calculating...(iter=0) BM=256, BN=256, BK=272
+1.194678 sec
+Calculating...(iter=1) BM=256, BN=256, BK=272
+1.195803 sec
+Calculating...(iter=2) BM=256, BN=256, BK=272
+1.203341 sec
+Calculating...(iter=3) BM=256, BN=256, BK=272
+1.195730 sec
+Calculating...(iter=4) BM=256, BN=256, BK=272
+1.195630 sec
+Validating...
+Result: VALID
+Avg. time: 1.197036 sec
+Avg. throughput: 14.352002 GFLOPS
+Running with block size BK=288
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 288
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=288
+Calculating...(iter=0) BM=256, BN=256, BK=288
+1.255240 sec
+Calculating...(iter=1) BM=256, BN=256, BK=288
+1.255005 sec
+Calculating...(iter=2) BM=256, BN=256, BK=288
+1.263560 sec
+Calculating...(iter=3) BM=256, BN=256, BK=288
+1.253847 sec
+Calculating...(iter=4) BM=256, BN=256, BK=288
+1.253557 sec
+Validating...
+Result: VALID
+Avg. time: 1.256242 sec
+Avg. throughput: 13.675608 GFLOPS
+Running with block size BK=304
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 304
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=304
+Calculating...(iter=0) BM=256, BN=256, BK=304
+1.295520 sec
+Calculating...(iter=1) BM=256, BN=256, BK=304
+1.300619 sec
+Calculating...(iter=2) BM=256, BN=256, BK=304
+1.295238 sec
+Calculating...(iter=3) BM=256, BN=256, BK=304
+1.294625 sec
+Calculating...(iter=4) BM=256, BN=256, BK=304
+1.293321 sec
+Validating...
+Result: VALID
+Avg. time: 1.295864 sec
+Avg. throughput: 13.257459 GFLOPS
+Running with block size BK=320
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 320
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=320
+Calculating...(iter=0) BM=256, BN=256, BK=320
+1.315966 sec
+Calculating...(iter=1) BM=256, BN=256, BK=320
+1.326401 sec
+Calculating...(iter=2) BM=256, BN=256, BK=320
+1.316508 sec
+Calculating...(iter=3) BM=256, BN=256, BK=320
+1.318508 sec
+Calculating...(iter=4) BM=256, BN=256, BK=320
+1.315699 sec
+Validating...
+Result: VALID
+Avg. time: 1.318616 sec
+Avg. throughput: 13.028710 GFLOPS
+Running with block size BK=336
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 336
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=336
+Calculating...(iter=0) BM=256, BN=256, BK=336
+1.369183 sec
+Calculating...(iter=1) BM=256, BN=256, BK=336
+1.376483 sec
+Calculating...(iter=2) BM=256, BN=256, BK=336
+1.366946 sec
+Calculating...(iter=3) BM=256, BN=256, BK=336
+1.371891 sec
+Calculating...(iter=4) BM=256, BN=256, BK=336
+1.368433 sec
+Validating...
+Result: VALID
+Avg. time: 1.370587 sec
+Avg. throughput: 12.534678 GFLOPS
+Running with block size BK=352
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 352
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=352
+Calculating...(iter=0) BM=256, BN=256, BK=352
+1.380090 sec
+Calculating...(iter=1) BM=256, BN=256, BK=352
+1.390834 sec
+Calculating...(iter=2) BM=256, BN=256, BK=352
+1.381757 sec
+Calculating...(iter=3) BM=256, BN=256, BK=352
+1.382366 sec
+Calculating...(iter=4) BM=256, BN=256, BK=352
+1.381406 sec
+Validating...
+Result: VALID
+Avg. time: 1.383291 sec
+Avg. throughput: 12.419567 GFLOPS
+Running with block size BK=368
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 368
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=368
+Calculating...(iter=0) BM=256, BN=256, BK=368
+1.336343 sec
+Calculating...(iter=1) BM=256, BN=256, BK=368
+1.344398 sec
+Calculating...(iter=2) BM=256, BN=256, BK=368
+1.336809 sec
+Calculating...(iter=3) BM=256, BN=256, BK=368
+1.332839 sec
+Calculating...(iter=4) BM=256, BN=256, BK=368
+1.334953 sec
+Validating...
+Result: VALID
+Avg. time: 1.337068 sec
+Avg. throughput: 12.848908 GFLOPS
+Running with block size BK=384
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 384
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=384
+Calculating...(iter=0) BM=256, BN=256, BK=384
+1.418171 sec
+Calculating...(iter=1) BM=256, BN=256, BK=384
+1.430014 sec
+Calculating...(iter=2) BM=256, BN=256, BK=384
+1.415168 sec
+Calculating...(iter=3) BM=256, BN=256, BK=384
+1.417347 sec
+Calculating...(iter=4) BM=256, BN=256, BK=384
+1.415995 sec
+Validating...
+Result: VALID
+Avg. time: 1.419339 sec
+Avg. throughput: 12.104132 GFLOPS
+Running with block size BK=400
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 400
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=400
+Calculating...(iter=0) BM=256, BN=256, BK=400
+1.408142 sec
+Calculating...(iter=1) BM=256, BN=256, BK=400
+1.413236 sec
+Calculating...(iter=2) BM=256, BN=256, BK=400
+1.406075 sec
+Calculating...(iter=3) BM=256, BN=256, BK=400
+1.407614 sec
+Calculating...(iter=4) BM=256, BN=256, BK=400
+1.406865 sec
+Validating...
+Result: VALID
+Avg. time: 1.408386 sec
+Avg. throughput: 12.198265 GFLOPS
+Running with block size BK=416
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 416
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=416
+Calculating...(iter=0) BM=256, BN=256, BK=416
+1.428732 sec
+Calculating...(iter=1) BM=256, BN=256, BK=416
+1.438249 sec
+Calculating...(iter=2) BM=256, BN=256, BK=416
+1.428868 sec
+Calculating...(iter=3) BM=256, BN=256, BK=416
+1.430387 sec
+Calculating...(iter=4) BM=256, BN=256, BK=416
+1.428803 sec
+Validating...
+Result: VALID
+Avg. time: 1.431008 sec
+Avg. throughput: 12.005434 GFLOPS
+Running with block size BK=432
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 432
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=432
+Calculating...(iter=0) BM=256, BN=256, BK=432
+1.439678 sec
+Calculating...(iter=1) BM=256, BN=256, BK=432
+1.449242 sec
+Calculating...(iter=2) BM=256, BN=256, BK=432
+1.441964 sec
+Calculating...(iter=3) BM=256, BN=256, BK=432
+1.441988 sec
+Calculating...(iter=4) BM=256, BN=256, BK=432
+1.441917 sec
+Validating...
+Result: VALID
+Avg. time: 1.442958 sec
+Avg. throughput: 11.906009 GFLOPS
+Running with block size BK=448
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 448
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=448
+Calculating...(iter=0) BM=256, BN=256, BK=448
+1.412563 sec
+Calculating...(iter=1) BM=256, BN=256, BK=448
+1.426519 sec
+Calculating...(iter=2) BM=256, BN=256, BK=448
+1.412878 sec
+Calculating...(iter=3) BM=256, BN=256, BK=448
+1.417171 sec
+Calculating...(iter=4) BM=256, BN=256, BK=448
+1.415603 sec
+Validating...
+Result: VALID
+Avg. time: 1.416947 sec
+Avg. throughput: 12.124569 GFLOPS
+Running with block size BK=464
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 464
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=464
+Calculating...(iter=0) BM=256, BN=256, BK=464
+1.456171 sec
+Calculating...(iter=1) BM=256, BN=256, BK=464
+1.460635 sec
+Calculating...(iter=2) BM=256, BN=256, BK=464
+1.455855 sec
+Calculating...(iter=3) BM=256, BN=256, BK=464
+1.456427 sec
+Calculating...(iter=4) BM=256, BN=256, BK=464
+1.454548 sec
+Validating...
+Result: VALID
+Avg. time: 1.456727 sec
+Avg. throughput: 11.793470 GFLOPS
+Running with block size BK=480
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 480
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=480
+Calculating...(iter=0) BM=256, BN=256, BK=480
+1.460379 sec
+Calculating...(iter=1) BM=256, BN=256, BK=480
+1.468603 sec
+Calculating...(iter=2) BM=256, BN=256, BK=480
+1.462707 sec
+Calculating...(iter=3) BM=256, BN=256, BK=480
+1.464872 sec
+Calculating...(iter=4) BM=256, BN=256, BK=480
+1.460353 sec
+Validating...
+Result: VALID
+Avg. time: 1.463383 sec
+Avg. throughput: 11.739832 GFLOPS
+Running with block size BK=496
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 496
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=496
+Calculating...(iter=0) BM=256, BN=256, BK=496
+1.448329 sec
+Calculating...(iter=1) BM=256, BN=256, BK=496
+1.456474 sec
+Calculating...(iter=2) BM=256, BN=256, BK=496
+1.449388 sec
+Calculating...(iter=3) BM=256, BN=256, BK=496
+1.449260 sec
+Calculating...(iter=4) BM=256, BN=256, BK=496
+1.448653 sec
+Validating...
+Result: VALID
+Avg. time: 1.450421 sec
+Avg. throughput: 11.844750 GFLOPS
+Running with block size BK=512
+Options:
+  Problem size: M = 2048, N = 2048, K = 2048
+ Block size: BM = 256, BN = 256, BK = 512
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=256, BN=256, BK=512
+Calculating...(iter=0) BM=256, BN=256, BK=512
+1.454488 sec
+Calculating...(iter=1) BM=256, BN=256, BK=512
+1.459992 sec
+Calculating...(iter=2) BM=256, BN=256, BK=512
+1.449127 sec
+Calculating...(iter=3) BM=256, BN=256, BK=512
+1.448110 sec
+Calculating...(iter=4) BM=256, BN=256, BK=512
+1.450794 sec
+Validating...
+Result: VALID
+Avg. time: 1.452502 sec
+Avg. throughput: 11.827775 GFLOPS
