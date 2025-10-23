@@ -1,0 +1,594 @@
+Running with 1 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 1
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 11.034997 sec
+Calculating...(iter=1) 11.030870 sec
+Calculating...(iter=2) 11.036941 sec
+Calculating...(iter=3) 11.036907 sec
+Calculating...(iter=4) 11.033890 sec
+Validating...
+Result: VALID
+Avg. time: 11.034721 sec
+Avg. throughput: 12.455136 GFLOPS
+Running with 2 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 2
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 5.721572 sec
+Calculating...(iter=1) 5.726366 sec
+Calculating...(iter=2) 5.625218 sec
+Calculating...(iter=3) 5.711833 sec
+Calculating...(iter=4) 5.621023 sec
+Validating...
+Result: VALID
+Avg. time: 5.681202 sec
+Avg. throughput: 24.191878 GFLOPS
+Running with 3 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 3
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 3.934225 sec
+Calculating...(iter=1) 3.846802 sec
+Calculating...(iter=2) 3.806392 sec
+Calculating...(iter=3) 3.796756 sec
+Calculating...(iter=4) 3.844155 sec
+Validating...
+Result: VALID
+Avg. time: 3.845666 sec
+Avg. throughput: 35.738661 GFLOPS
+Running with 4 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 4
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 2.919888 sec
+Calculating...(iter=1) 2.900662 sec
+Calculating...(iter=2) 2.889149 sec
+Calculating...(iter=3) 2.899661 sec
+Calculating...(iter=4) 2.862623 sec
+Validating...
+Result: VALID
+Avg. time: 2.894397 sec
+Avg. throughput: 47.484493 GFLOPS
+Running with 5 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 5
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 2.400300 sec
+Calculating...(iter=1) 2.337460 sec
+Calculating...(iter=2) 2.327117 sec
+Calculating...(iter=3) 2.369160 sec
+Calculating...(iter=4) 2.334337 sec
+Validating...
+Result: VALID
+Avg. time: 2.353675 sec
+Avg. throughput: 58.393349 GFLOPS
+Running with 6 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 6
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 2.092151 sec
+Calculating...(iter=1) 2.001644 sec
+Calculating...(iter=2) 2.022612 sec
+Calculating...(iter=3) 2.012032 sec
+Calculating...(iter=4) 2.000861 sec
+Validating...
+Result: VALID
+Avg. time: 2.025860 sec
+Avg. throughput: 67.842276 GFLOPS
+Running with 7 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 7
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 1.771987 sec
+Calculating...(iter=1) 1.745599 sec
+Calculating...(iter=2) 1.734161 sec
+Calculating...(iter=3) 1.722162 sec
+Calculating...(iter=4) 1.744021 sec
+Validating...
+Result: VALID
+Avg. time: 1.743586 sec
+Avg. throughput: 78.825455 GFLOPS
+Running with 8 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 8
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 1.592298 sec
+Calculating...(iter=1) 1.546469 sec
+Calculating...(iter=2) 1.510969 sec
+Calculating...(iter=3) 1.540008 sec
+Calculating...(iter=4) 1.533702 sec
+Validating...
+Result: VALID
+Avg. time: 1.544689 sec
+Avg. throughput: 88.975157 GFLOPS
+Running with 9 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 9
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 1.390336 sec
+Calculating...(iter=1) 1.389844 sec
+Calculating...(iter=2) 1.389244 sec
+Calculating...(iter=3) 1.376896 sec
+Calculating...(iter=4) 1.384090 sec
+Validating...
+Result: VALID
+Avg. time: 1.386082 sec
+Avg. throughput: 99.156433 GFLOPS
+Running with 10 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 10
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 1.251771 sec
+Calculating...(iter=1) 1.244529 sec
+Calculating...(iter=2) 1.250170 sec
+Calculating...(iter=3) 1.277718 sec
+Calculating...(iter=4) 1.257531 sec
+Validating...
+Result: VALID
+Avg. time: 1.256344 sec
+Avg. throughput: 109.395974 GFLOPS
+Running with 11 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 11
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 1.141991 sec
+Calculating...(iter=1) 1.137329 sec
+Calculating...(iter=2) 1.143645 sec
+Calculating...(iter=3) 1.133866 sec
+Calculating...(iter=4) 1.128138 sec
+Validating...
+Result: VALID
+Avg. time: 1.136994 sec
+Avg. throughput: 120.879237 GFLOPS
+Running with 12 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 12
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 1.037083 sec
+Calculating...(iter=1) 1.070134 sec
+Calculating...(iter=2) 1.051617 sec
+Calculating...(iter=3) 1.030140 sec
+Calculating...(iter=4) 1.050456 sec
+Validating...
+Result: VALID
+Avg. time: 1.047886 sec
+Avg. throughput: 131.158285 GFLOPS
+Running with 13 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 13
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.974103 sec
+Calculating...(iter=1) 0.979507 sec
+Calculating...(iter=2) 0.984642 sec
+Calculating...(iter=3) 0.965136 sec
+Calculating...(iter=4) 0.975226 sec
+Validating...
+Result: VALID
+Avg. time: 0.975723 sec
+Avg. throughput: 140.858610 GFLOPS
+Running with 14 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 14
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.907925 sec
+Calculating...(iter=1) 0.927049 sec
+Calculating...(iter=2) 0.932134 sec
+Calculating...(iter=3) 0.900407 sec
+Calculating...(iter=4) 0.889443 sec
+Validating...
+Result: VALID
+Avg. time: 0.911392 sec
+Avg. throughput: 150.801211 GFLOPS
+Running with 15 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 15
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.865338 sec
+Calculating...(iter=1) 0.851881 sec
+Calculating...(iter=2) 0.860292 sec
+Calculating...(iter=3) 0.855869 sec
+Calculating...(iter=4) 0.839892 sec
+Validating...
+Result: VALID
+Avg. time: 0.854654 sec
+Avg. throughput: 160.812308 GFLOPS
+Running with 16 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 16
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.890760 sec
+Calculating...(iter=1) 0.864711 sec
+Calculating...(iter=2) 0.864570 sec
+Calculating...(iter=3) 0.836851 sec
+Calculating...(iter=4) 0.862475 sec
+Validating...
+Result: VALID
+Avg. time: 0.863873 sec
+Avg. throughput: 159.096192 GFLOPS
+Running with 16 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 16
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.909235 sec
+Calculating...(iter=1) 0.855509 sec
+Calculating...(iter=2) 0.847053 sec
+Calculating...(iter=3) 0.844748 sec
+Calculating...(iter=4) 0.843560 sec
+Validating...
+Result: VALID
+Avg. time: 0.860021 sec
+Avg. throughput: 159.808871 GFLOPS
+Running with 24 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 24
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.728938 sec
+Calculating...(iter=1) 0.658000 sec
+Calculating...(iter=2) 0.724932 sec
+Calculating...(iter=3) 0.638623 sec
+Calculating...(iter=4) 0.593774 sec
+Validating...
+Result: VALID
+Avg. time: 0.668854 sec
+Avg. throughput: 205.484365 GFLOPS
+Running with 32 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 32
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.826887 sec
+Calculating...(iter=1) 0.785250 sec
+Calculating...(iter=2) 0.650910 sec
+Calculating...(iter=3) 0.590198 sec
+Calculating...(iter=4) 0.536025 sec
+Validating...
+Result: VALID
+Avg. time: 0.677854 sec
+Avg. throughput: 202.755967 GFLOPS
+Running with 40 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 40
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.475444 sec
+Calculating...(iter=1) 0.464962 sec
+Calculating...(iter=2) 0.464190 sec
+Calculating...(iter=3) 0.485505 sec
+Calculating...(iter=4) 0.477809 sec
+Validating...
+Result: VALID
+Avg. time: 0.473582 sec
+Avg. throughput: 290.211439 GFLOPS
+Running with 48 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 48
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.518527 sec
+Calculating...(iter=1) 0.519827 sec
+Calculating...(iter=2) 0.510660 sec
+Calculating...(iter=3) 0.500705 sec
+Calculating...(iter=4) 0.502207 sec
+Validating...
+Result: VALID
+Avg. time: 0.510385 sec
+Avg. throughput: 269.284732 GFLOPS
+Running with 56 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 56
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.575460 sec
+Calculating...(iter=1) 0.570294 sec
+Calculating...(iter=2) 0.578701 sec
+Calculating...(iter=3) 0.568303 sec
+Calculating...(iter=4) 0.599531 sec
+Validating...
+Result: VALID
+Avg. time: 0.578458 sec
+Avg. throughput: 237.595486 GFLOPS
+Running with 64 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 64
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.783228 sec
+Calculating...(iter=1) 0.820710 sec
+Calculating...(iter=2) 0.803485 sec
+Calculating...(iter=3) 0.920072 sec
+Calculating...(iter=4) 0.827181 sec
+Validating...
+Result: VALID
+Avg. time: 0.830935 sec
+Avg. throughput: 165.402743 GFLOPS
+Running with 64 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 64
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.789861 sec
+Calculating...(iter=1) 0.815419 sec
+Calculating...(iter=2) 0.823033 sec
+Calculating...(iter=3) 0.839714 sec
+Calculating...(iter=4) 0.813635 sec
+Validating...
+Result: VALID
+Avg. time: 0.816332 sec
+Avg. throughput: 168.361501 GFLOPS
+Running with 80 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 80
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.694801 sec
+Calculating...(iter=1) 0.705905 sec
+Calculating...(iter=2) 0.710042 sec
+Calculating...(iter=3) 0.717088 sec
+Calculating...(iter=4) 0.710727 sec
+Validating...
+Result: VALID
+Avg. time: 0.707713 sec
+Avg. throughput: 194.201595 GFLOPS
+Running with 96 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 96
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.686320 sec
+Calculating...(iter=1) 0.692357 sec
+Calculating...(iter=2) 0.694503 sec
+Calculating...(iter=3) 0.693014 sec
+Calculating...(iter=4) 0.710241 sec
+Validating...
+Result: VALID
+Avg. time: 0.695287 sec
+Avg. throughput: 197.672296 GFLOPS
+Running with 112 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 112
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.671418 sec
+Calculating...(iter=1) 0.676297 sec
+Calculating...(iter=2) 0.679250 sec
+Calculating...(iter=3) 0.675838 sec
+Calculating...(iter=4) 0.689475 sec
+Validating...
+Result: VALID
+Avg. time: 0.678456 sec
+Avg. throughput: 202.576210 GFLOPS
+Running with 128 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 128
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.698490 sec
+Calculating...(iter=1) 0.710387 sec
+Calculating...(iter=2) 0.712854 sec
+Calculating...(iter=3) 0.699866 sec
+Calculating...(iter=4) 0.705786 sec
+Validating...
+Result: VALID
+Avg. time: 0.705477 sec
+Avg. throughput: 194.817181 GFLOPS
+Running with 128 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 128
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.707904 sec
+Calculating...(iter=1) 0.707499 sec
+Calculating...(iter=2) 0.712329 sec
+Calculating...(iter=3) 0.706349 sec
+Calculating...(iter=4) 0.707311 sec
+Validating...
+Result: VALID
+Avg. time: 0.708278 sec
+Avg. throughput: 194.046519 GFLOPS
+Running with 160 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 160
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.652248 sec
+Calculating...(iter=1) 0.655397 sec
+Calculating...(iter=2) 0.654216 sec
+Calculating...(iter=3) 0.656536 sec
+Calculating...(iter=4) 0.664229 sec
+Validating...
+Result: VALID
+Avg. time: 0.656525 sec
+Avg. throughput: 209.343049 GFLOPS
+Running with 192 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 192
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.660765 sec
+Calculating...(iter=1) 0.655298 sec
+Calculating...(iter=2) 0.663359 sec
+Calculating...(iter=3) 0.670190 sec
+Calculating...(iter=4) 0.659988 sec
+Validating...
+Result: VALID
+Avg. time: 0.661920 sec
+Avg. throughput: 207.636856 GFLOPS
+Running with 224 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 224
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.673182 sec
+Calculating...(iter=1) 0.672087 sec
+Calculating...(iter=2) 0.678491 sec
+Calculating...(iter=3) 0.674234 sec
+Calculating...(iter=4) 0.679144 sec
+Validating...
+Result: VALID
+Avg. time: 0.675428 sec
+Avg. throughput: 203.484351 GFLOPS
+Running with 256 threads
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+  Number of threads: 256
+  Number of iterations: 5
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+Calculating...(iter=0) 0.642137 sec
+Calculating...(iter=1) 0.631419 sec
+Calculating...(iter=2) 0.650832 sec
+Calculating...(iter=3) 0.648599 sec
+Calculating...(iter=4) 0.651570 sec
+Validating...
+Result: VALID
+Avg. time: 0.644912 sec
+Avg. throughput: 213.112880 GFLOPS
