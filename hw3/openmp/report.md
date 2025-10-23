@@ -102,8 +102,35 @@
 ## problem 2
 
 실험 방법 
+- 우선 matmul.c 코드에서 B_T 전치를 제거하고, Blocking + ikj 접근을 통해 표준화한다. (기타 오버헤드를 제거하고 메모리 접근 패턴을 표준화)
+- 이때 블럭 하나의 메모리 크기는 Footprint = 4*(BN * BM + BN * BK + BM * BK)로 계산 가능하다.
+- 블럭 크기를 증가시켜서 Footprint 값에 따른 throughput을 기록, Footprint = cache size * 70%에서 캐시 포화로 인해 성능 변곡점이 올 것이므로 이를 통해 역산 가능
 
-실제 캐시 크기
+L1 캐시
+![alt text](image-5.png)
+BK = 72에서 변곡점이 발견됨.  
+4KB + 0.25KB * BK = 22KB, 32KB의 70%, L1 캐시의 사이즈가 32KB라고 추산
+
+![alt text](image-6.png)
+본 그래프에서 한 소켓 내의 두 코어에 스레드를 할당하였을 때도 스레드 당 Footprint의 변곡점이 바뀌지 않았으므로, private 캐시라고 볼 수 있다.
+
+L2 캐시
+![alt text](image-7.png)
+마찬가지로
+1MB의 70~80% 수준의 footprint에서 변곡점이 발견됨.
+L2 캐시의 사이즈가 1MB라고 추산
+
+![alt text](image-8.png)
+그림 2에서 한 소켓 내의 두 코어에 스레드를 할당하였을 때도 스레드 당 Footprint의 변곡점이 바뀌지 않았으므로, private 캐시라고 볼 수 있다.
+
+L3 캐시
+![alt text](image-9.png)
+![alt text](image-10.png)
+
+스레드가 2에서 4가 되었을 때, 스레드 당 변곡점인 Footprint 값이 감소한 것을 확인할 수 있다. 따라서 L3 캐시는 shared 캐시라고 볼 수 있다.
+
+Footprint = 6MB 근처에서 변곡점을 갖고, 2 threads 이므로 12MB,
+12MB = 17.14MB * 0.7 이므로 L3 캐시 사이즈를 17.14MB로 추산 가능
 
 ![alt text](image-4.png)
 코어의 개수가 32개, 소켓의 개수가 2개이므로
@@ -111,24 +138,5 @@
 - L2 - 1MB (per core)
 - L3 - 22MB (per socket)
 
-Footprint = 4*(BN * BM + BN * BK + BM * BK)
-
-Footprint = cache size * 70%에서 캐시 포화로 인해 성능 변곡점이 올 것이므로 이를 통해 역산 가능
-
-L1
-![alt text](image-5.png)
-![alt text](image-6.png)
-BK = 72에서 변곡점이 발견됨.  
-4KB + 0.25KB * BK = 22KB, 32KB의 70%, L1 사이즈가 32KB라고 추산   
-
-L2
-![alt text](image-7.png)
-![alt text](image-8.png)
-
-마찬가지로
-1MB의 70~80% 수준의 footprint에서 변곡점이 발견됨.
-L2 사이즈가 1MB라고 추산 
-
-
-L3
-
+L1, L2 캐시의 값은 정확히 추산되었으나, L3의 경우 다소 오차가 있었다.
+캐시가 공유됨에 따라 스레드 간 간섭, conflict miss 등으로 인해 throughput이 더 일찍 꺾이는 것을 원인으로 추정해볼 수 있다.

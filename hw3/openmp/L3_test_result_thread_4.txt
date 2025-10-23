@@ -1,0 +1,336 @@
+Running with block size BK=64 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 64
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=64
+Calculating...(iter=0) BM=512, BN=512, BK=64
+1.843622 sec
+Calculating...(iter=1) BM=512, BN=512, BK=64
+1.844104 sec
+Calculating...(iter=2) BM=512, BN=512, BK=64
+1.846118 sec
+Validating...
+Result: VALID
+Avg. time: 1.844615 sec
+Avg. throughput: 74.508215 GFLOPS
+Running with block size BK=128 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 128
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=128
+Calculating...(iter=0) BM=512, BN=512, BK=128
+1.824545 sec
+Calculating...(iter=1) BM=512, BN=512, BK=128
+1.818184 sec
+Calculating...(iter=2) BM=512, BN=512, BK=128
+1.826236 sec
+Validating...
+Result: VALID
+Avg. time: 1.822988 sec
+Avg. throughput: 75.392122 GFLOPS
+Running with block size BK=192 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 192
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=192
+Calculating...(iter=0) BM=512, BN=512, BK=192
+1.936135 sec
+Calculating...(iter=1) BM=512, BN=512, BK=192
+1.935352 sec
+Calculating...(iter=2) BM=512, BN=512, BK=192
+1.936209 sec
+Validating...
+Result: VALID
+Avg. time: 1.935899 sec
+Avg. throughput: 70.994910 GFLOPS
+Running with block size BK=256 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 256
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=256
+Calculating...(iter=0) BM=512, BN=512, BK=256
+2.389669 sec
+Calculating...(iter=1) BM=512, BN=512, BK=256
+2.396396 sec
+Calculating...(iter=2) BM=512, BN=512, BK=256
+2.379105 sec
+Validating...
+Result: VALID
+Avg. time: 2.388390 sec
+Avg. throughput: 57.544606 GFLOPS
+Running with block size BK=320 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 320
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=320
+Calculating...(iter=0) BM=512, BN=512, BK=320
+3.023668 sec
+Calculating...(iter=1) BM=512, BN=512, BK=320
+3.080748 sec
+Calculating...(iter=2) BM=512, BN=512, BK=320
+3.026758 sec
+Validating...
+Result: VALID
+Avg. time: 3.043725 sec
+Avg. throughput: 45.154859 GFLOPS
+Running with block size BK=384 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 384
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=384
+Calculating...(iter=0) BM=512, BN=512, BK=384
+3.730070 sec
+Calculating...(iter=1) BM=512, BN=512, BK=384
+3.699879 sec
+Calculating...(iter=2) BM=512, BN=512, BK=384
+3.690057 sec
+Validating...
+Result: VALID
+Avg. time: 3.706669 sec
+Avg. throughput: 37.078832 GFLOPS
+Running with block size BK=448 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 448
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=448
+Calculating...(iter=0) BM=512, BN=512, BK=448
+3.902522 sec
+Calculating...(iter=1) BM=512, BN=512, BK=448
+4.013765 sec
+Calculating...(iter=2) BM=512, BN=512, BK=448
+4.072858 sec
+Validating...
+Result: VALID
+Avg. time: 3.996382 sec
+Avg. throughput: 34.390849 GFLOPS
+Running with block size BK=512 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 512
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=512
+Calculating...(iter=0) BM=512, BN=512, BK=512
+4.220447 sec
+Calculating...(iter=1) BM=512, BN=512, BK=512
+4.220617 sec
+Calculating...(iter=2) BM=512, BN=512, BK=512
+4.220785 sec
+Validating...
+Result: VALID
+Avg. time: 4.220616 sec
+Avg. throughput: 32.563718 GFLOPS
+Running with block size BK=576 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 576
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=576
+Calculating...(iter=0) BM=512, BN=512, BK=576
+4.223378 sec
+Calculating...(iter=1) BM=512, BN=512, BK=576
+4.213174 sec
+Calculating...(iter=2) BM=512, BN=512, BK=576
+4.218583 sec
+Validating...
+Result: VALID
+Avg. time: 4.218378 sec
+Avg. throughput: 32.580992 GFLOPS
+Running with block size BK=640 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 640
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=640
+Calculating...(iter=0) BM=512, BN=512, BK=640
+4.166953 sec
+Calculating...(iter=1) BM=512, BN=512, BK=640
+4.160868 sec
+Calculating...(iter=2) BM=512, BN=512, BK=640
+4.158042 sec
+Validating...
+Result: VALID
+Avg. time: 4.161954 sec
+Avg. throughput: 33.022697 GFLOPS
+Running with block size BK=704 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 704
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=704
+Calculating...(iter=0) BM=512, BN=512, BK=704
+4.297547 sec
+Calculating...(iter=1) BM=512, BN=512, BK=704
+4.297831 sec
+Calculating...(iter=2) BM=512, BN=512, BK=704
+4.291579 sec
+Validating...
+Result: VALID
+Avg. time: 4.295652 sec
+Avg. throughput: 31.994898 GFLOPS
+Running with block size BK=768 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 768
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=768
+Calculating...(iter=0) BM=512, BN=512, BK=768
+4.180358 sec
+Calculating...(iter=1) BM=512, BN=512, BK=768
+4.187153 sec
+Calculating...(iter=2) BM=512, BN=512, BK=768
+4.178172 sec
+Validating...
+Result: VALID
+Avg. time: 4.181895 sec
+Avg. throughput: 32.865237 GFLOPS
+Running with block size BK=832 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 832
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=832
+Calculating...(iter=0) BM=512, BN=512, BK=832
+4.347105 sec
+Calculating...(iter=1) BM=512, BN=512, BK=832
+4.337070 sec
+Calculating...(iter=2) BM=512, BN=512, BK=832
+4.340345 sec
+Validating...
+Result: VALID
+Avg. time: 4.341507 sec
+Avg. throughput: 31.656973 GFLOPS
+Running with block size BK=896 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 896
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=896
+Calculating...(iter=0) BM=512, BN=512, BK=896
+4.353986 sec
+Calculating...(iter=1) BM=512, BN=512, BK=896
+4.362641 sec
+Calculating...(iter=2) BM=512, BN=512, BK=896
+4.346741 sec
+Validating...
+Result: VALID
+Avg. time: 4.354456 sec
+Avg. throughput: 31.562828 GFLOPS
+Running with block size BK=960 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 960
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=960
+Calculating...(iter=0) BM=512, BN=512, BK=960
+4.246346 sec
+Calculating...(iter=1) BM=512, BN=512, BK=960
+4.247357 sec
+Calculating...(iter=2) BM=512, BN=512, BK=960
+4.236125 sec
+Validating...
+Result: VALID
+Avg. time: 4.243276 sec
+Avg. throughput: 32.389823 GFLOPS
+Running with block size BK=1024 (2 threads on different cores)
+Options:
+  Problem size: M = 4096, N = 4096, K = 4096
+ Block size: BM = 512, BN = 512, BK = 1024
+  Number of threads: 4
+  Number of iterations: 3
+  Print matrix: off
+  Validation: on
+
+Initializing... done!
+BM=512, BN=512, BK=1024
+Calculating...(iter=0) BM=512, BN=512, BK=1024
+4.385566 sec
+Calculating...(iter=1) BM=512, BN=512, BK=1024
+4.381068 sec
+Calculating...(iter=2) BM=512, BN=512, BK=1024
+4.366260 sec
+Validating...
+Result: VALID
+Avg. time: 4.377632 sec
+Avg. throughput: 31.395733 GFLOPS
