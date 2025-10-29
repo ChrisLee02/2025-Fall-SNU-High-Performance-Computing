@@ -30,8 +30,6 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
   CHECK_ERROR(err);
   err = clEnqueueWriteBuffer(queue, b_d, CL_TRUE, 0, K * N * sizeof(float), B, 0, NULL, NULL);
   CHECK_ERROR(err);
-  err = clEnqueueWriteBuffer(queue, c_d, CL_TRUE, 0, M * N * sizeof(float), C, 0, NULL, NULL);
-  CHECK_ERROR(err);
 
   // Set kernel arguments
   err = clSetKernelArg(kernel, 0, sizeof(cl_mem), &a_d);
