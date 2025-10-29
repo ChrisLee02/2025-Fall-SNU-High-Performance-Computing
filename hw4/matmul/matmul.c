@@ -23,6 +23,52 @@ static cl_mem a_d, b_d, c_d;
 
 void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
   // TODO: FILL_IN_HERE
+  cl_int err;
+
+  // Copy matrices A and B to GPU
+  err = clEnqueueWriteBuffer(queue, a_d, CL_TRUE, 0, M * K * sizeof(float), A, 0, NULL, NULL);
+  CHECK_ERROR(err);
+  err = clEnqueueWriteBuffer(queue, b_d, CL_TRUE, 0, K * N * sizeof(float), B, 0, NULL, NULL);
+  CHECK_ERROR(err);
+  err = clEnqueueWriteBuffer(queue, c_d, CL_TRUE, 0, M * N * sizeof(float), C, 0, NULL, NULL);
+  CHECK_ERROR(err);
+
+  // Set kernel arguments
+  err = clSetKernelArg(kernel, 0, sizeof(cl_mem), &a_d);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 1, sizeof(cl_mem), &b_d);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 2, sizeof(cl_mem), &c_d);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 3, sizeof(int), &M);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 4, sizeof(int), &N);
+  CHECK_ERROR(err);
+  err = clSetKernelArg(kernel, 5, sizeof(int), &K);
+  CHECK_ERROR(err);
+
+  // Setup OpenCL global work size and local work size
+  size_t TILE = 32;
+  size_t gws[2] = {
+      (size_t)((N + TILE - 1) / TILE) * TILE,
+      (size_t)((M + TILE - 1) / TILE) * TILE
+  };
+
+  size_t lws[2] = {TILE, TILE};
+
+  // Run kernel
+  err = clEnqueueNDRangeKernel(queue, kernel, 2, NULL, gws, lws, 0, NULL, NULL);
+  CHECK_ERROR(err);
+
+  err = clFinish(queue);
+  CHECK_ERROR(err);
+
+  // Copy result matrix C back to CPU
+  err = clEnqueueReadBuffer(queue, c_d, CL_TRUE, 0, M * N * sizeof(float), C, 0, NULL, NULL);
+  CHECK_ERROR(err);
+
+  err = clFinish(queue);
+  CHECK_ERROR(err);
 }
 
 static void print_platform_info(cl_platform_id platform) {
@@ -122,4 +168,12 @@ void matmul_initialize(int M, int N, int K) {
   CHECK_ERROR(err);
 }
 
-void matmul_finalize() {}
+void matmul_finalize() {
+  clReleaseMemObject(a_d);
+  clReleaseMemObject(b_d);
+  clReleaseMemObject(c_d);
+  clReleaseKernel(kernel);
+  clReleaseProgram(program);
+  clReleaseCommandQueue(queue);
+  clReleaseContext(context);
+}

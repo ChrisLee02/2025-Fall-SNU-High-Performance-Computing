@@ -38,4 +38,8 @@ c, d의 정보는 nvidia-smi -q로부터, e의 정보는 clinfo로부터 얻을 
 ## problem 2
 
 
-
+The NVIDIA TITAN RTX, based on the Turing architecture (Compute Capability 7.5), features a unified L1 cache and shared memory that totals 96 KB per streaming multiprocessor (SM). A developer can configure this memory allocation to prioritize either the L1 cache or shared memory, based on the specific needs of their CUDA kernel. 
+Configurable shared memory and L1 cache 
+For the TITAN RTX and other Turing-based GPUs, there are two possible configurations for the 96 KB L1/Shared Memory block per SM: 
+64 KB shared memory / 32 KB L1 cache: This is the ideal configuration for compute kernels that need to maximize the use of fast on-chip shared memory.
+32 KB shared memory / 64 KB L1 cache: This option favors kernels that rely more heavily on L1 cache for local data, such as graphics or texture-heavy applications. 
