@@ -36,10 +36,17 @@ Max work group size                             1024
 c, d의 정보는 nvidia-smi -q로부터, e의 정보는 clinfo로부터 얻을 수 있다.
 
 ## problem 2
+#### 병렬화 방식  
+OpenCL API를 이용한 GPU
+GPU의 work item 하나가 2x2의 C를 계산하도록 하고, work item을 work group으로 묶어 타일링하여 로컬 메모리 재활용을 극대화함.
 
 
-The NVIDIA TITAN RTX, based on the Turing architecture (Compute Capability 7.5), features a unified L1 cache and shared memory that totals 96 KB per streaming multiprocessor (SM). A developer can configure this memory allocation to prioritize either the L1 cache or shared memory, based on the specific needs of their CUDA kernel. 
-Configurable shared memory and L1 cache 
-For the TITAN RTX and other Turing-based GPUs, there are two possible configurations for the 96 KB L1/Shared Memory block per SM: 
-64 KB shared memory / 32 KB L1 cache: This is the ideal configuration for compute kernels that need to maximize the use of fast on-chip shared memory.
-32 KB shared memory / 64 KB L1 cache: This option favors kernels that rely more heavily on L1 cache for local data, such as graphics or texture-heavy applications. 
+
+나이브
+![alt text](image-4.png)
+
+타일링
+![alt text](image-5.png)
+
+타일링 + 마이크로 타일링
+![alt text](image-6.png)
