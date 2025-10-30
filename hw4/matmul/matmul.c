@@ -47,12 +47,14 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
 
   // Setup OpenCL global work size and local work size
   size_t TILE = 32;
+  size_t THREAD_TILE = 2;
+
   size_t gws[2] = {
-      (size_t)((N + TILE - 1) / TILE) * TILE,
-      (size_t)((M + TILE - 1) / TILE) * TILE
+      (size_t)((N + TILE - 1) / TILE) * (TILE / THREAD_TILE),
+      (size_t)((M + TILE - 1) / TILE) * (TILE / THREAD_TILE)
   };
 
-  size_t lws[2] = {TILE, TILE};
+  size_t lws[2] = {TILE / THREAD_TILE, TILE / THREAD_TILE}; // 4x4 = 16 threads per group
 
   // Run kernel
   err = clEnqueueNDRangeKernel(queue, kernel, 2, NULL, gws, lws, 0, NULL, NULL);
