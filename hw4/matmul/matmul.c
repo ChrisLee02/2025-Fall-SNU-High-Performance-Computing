@@ -44,7 +44,7 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
   CHECK_ERROR(err);
   err = clSetKernelArg(kernel, 5, sizeof(int), &K);
   CHECK_ERROR(err);
-
+  
   // Setup OpenCL global work size and local work size
   size_t TILE = 32;
   size_t THREAD_TILE = 2;

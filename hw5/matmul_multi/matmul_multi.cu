@@ -69,6 +69,7 @@ void matmul(const float *A, const float *B, float *C, int M, int N, int K) {
 
   // DO NOT REMOVE; NEEDED FOR TIME MEASURE
   for (int i = 0; i < num_devices; i++) {
+    CUDA_CALL(cudaSetDevice(i));
     CUDA_CALL(cudaDeviceSynchronize());
   }
 }
