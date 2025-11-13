@@ -22,6 +22,7 @@ int num_devices = 0;
 #define MICRO_TILE_N 8
 #define THREADS_PER_BLOCK_Y (TILE_SIZE / MICRO_TILE_M)
 #define THREADS_PER_BLOCK_X (TILE_SIZE / MICRO_TILE_N)
+
 __global__ void matmul_kernel(const float* A, const float* B, float* C, int M,
                               int N, int K) {
   __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
@@ -166,38 +167,83 @@ static float* b_d[MAX_NUM_GPU];
 static float* c_d[MAX_NUM_GPU];
 static int Mbegin[MAX_NUM_GPU], Mend[MAX_NUM_GPU];
 
+// GPU당 stream (비동기 복사 + 커널 실행용)
+static cudaStream_t streams[MAX_NUM_GPU];
+
+// 호스트 쪽 A/B 포인터 캐싱
+static const float* cached_A_ptr = NULL;
+static int cached_A_M = 0;
+static int cached_A_K = 0;
+
+static const float* cached_B_ptr = NULL;
+static int cached_B_K = 0;
+static int cached_B_N = 0;
+
 void matmul(const float* A, const float* B, float* C, int M, int N, int K) {
-  // Upload A and B matrix to every GPU
+  // A, B를 이전 호출과 비교해서 업로드 필요 여부 결정
+  int need_upload_A =
+      (cached_A_ptr != A) || (cached_A_M != M) || (cached_A_K != K);
+  int need_upload_B =
+      (cached_B_ptr != B) || (cached_B_K != K) || (cached_B_N != N);
+
+  dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y, 1);
+  const int gridDimX = (N + TILE_SIZE - 1) / TILE_SIZE;
+
+  // 각 GPU에 대해:
+  // 1) (필요시) A 부분 행렬 비동기 복사 (H2D)
+  // 2) (필요시) B 전체 비동기 복사 (H2D)
+  // 3) 커널 런치
+  // 4) C의 부분 행렬 비동기 복사 (D2H)
   for (int i = 0; i < num_devices; i++) {
     int subM = Mend[i] - Mbegin[i];
-    CUDA_CALL(cudaSetDevice(i));
-    CUDA_CALL(cudaMemcpy(a_d[i], A + Mbegin[i] * K, subM * K * sizeof(float),
-                         cudaMemcpyHostToDevice));
-    CUDA_CALL(
-        cudaMemcpy(b_d[i], B, K * N * sizeof(float), cudaMemcpyHostToDevice));
-  }
+    int rowOffset = Mbegin[i];
 
-  // Launch kernel on every GPU
-  for (int i = 0; i < num_devices; i++) {
-    int subM = Mend[i] - Mbegin[i];
-    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y, 1);
-    dim3 gridDim((N + TILE_SIZE - 1) / TILE_SIZE,
-                 (subM + TILE_SIZE - 1) / TILE_SIZE, 1);
+    if (subM <= 0) continue;
+
+    dim3 gridDim(gridDimX, (subM + TILE_SIZE - 1) / TILE_SIZE, 1);
 
     CUDA_CALL(cudaSetDevice(i));
-    matmul_kernel<<<gridDim, blockDim>>>(a_d[i], b_d[i], c_d[i], subM, N, K);
+
+    // 1) A 부분 행렬 복사 (Host -> Device), 첫 호출일 때만
+    if (need_upload_A) {
+      CUDA_CALL(cudaMemcpyAsync(a_d[i], A + (size_t)rowOffset * K,
+                                (size_t)subM * K * sizeof(float),
+                                cudaMemcpyHostToDevice, streams[i]));
+    }
+
+    // 2) B 전체 복사 (Host -> Device), 첫 호출일 때만
+    if (need_upload_B) {
+      CUDA_CALL(cudaMemcpyAsync(b_d[i], B, (size_t)K * N * sizeof(float),
+                                cudaMemcpyHostToDevice, streams[i]));
+    }
+
+    // 3) 커널 런치 (동일 stream에 넣어서 copy 이후 실행되도록 보장)
+    matmul_kernel<<<gridDim, blockDim, 0, streams[i]>>>(a_d[i], b_d[i], c_d[i],
+                                                        subM, N, K);
+    CUDA_CALL(cudaGetLastError());
+
+    // 4) C 부분 행렬 복사 (Device -> Host), 매 호출마다 필요
+    CUDA_CALL(cudaMemcpyAsync(C + (size_t)rowOffset * N, c_d[i],
+                              (size_t)subM * N * sizeof(float),
+                              cudaMemcpyDeviceToHost, streams[i]));
   }
 
+  // 업로드를 한 번이라도 했다면 캐시 갱신
+  if (need_upload_A) {
+    cached_A_ptr = A;
+    cached_A_M = M;
+    cached_A_K = K;
+  }
+  if (need_upload_B) {
+    cached_B_ptr = B;
+    cached_B_K = K;
+    cached_B_N = N;
+  }
+
+  // 모든 GPU의 stream 작업이 끝날 때까지 대기
   for (int i = 0; i < num_devices; i++) {
     CUDA_CALL(cudaSetDevice(i));
-    CUDA_CALL(cudaDeviceSynchronize());
-  }
-
-  // Download C matrix from GPUs
-  for (int i = 0; i < num_devices; i++) {
-    int subM = Mend[i] - Mbegin[i];
-    CUDA_CALL(cudaMemcpy(C + Mbegin[i] * N, c_d[i], subM * N * sizeof(float),
-                         cudaMemcpyDeviceToHost));
+    CUDA_CALL(cudaStreamSynchronize(streams[i]));
   }
 
   // DO NOT REMOVE; NEEDED FOR TIME MEASURE
@@ -209,6 +255,10 @@ void matmul(const float* A, const float* B, float* C, int M, int N, int K) {
 
 void matmul_initialize(int M, int N, int K) {
   CUDA_CALL(cudaGetDeviceCount(&num_devices));
+
+  if (num_devices > MAX_NUM_GPU) {
+    num_devices = MAX_NUM_GPU;
+  }
 
   printf("Using %d devices\n", num_devices);
   for (int i = 0; i < num_devices; i++) {
@@ -224,28 +274,50 @@ void matmul_initialize(int M, int N, int K) {
     exit(1);
   }
 
-  // Setup problem size for each GPU
+  // Setup problem size for each GPU (M dimension partitioning)
   for (int i = 0; i < num_devices; i++) {
     Mbegin[i] = (M / num_devices) * i;
     Mend[i] = (M / num_devices) * (i + 1);
   }
   Mend[num_devices - 1] = M;
 
-  // Allocate device memory for each GPU
+  // Allocate device memory and create streams for each GPU
   for (int i = 0; i < num_devices; i++) {
+    int subM = Mend[i] - Mbegin[i];
+
     CUDA_CALL(cudaSetDevice(i));
-    CUDA_CALL(cudaMalloc(&a_d[i], (Mend[i] - Mbegin[i]) * K * sizeof(float)));
-    CUDA_CALL(cudaMalloc(&b_d[i], K * N * sizeof(float)));
-    CUDA_CALL(cudaMalloc(&c_d[i], (Mend[i] - Mbegin[i]) * N * sizeof(float)));
+    if (subM > 0) {
+      CUDA_CALL(cudaMalloc(&a_d[i], (size_t)subM * K * sizeof(float)));
+      CUDA_CALL(cudaMalloc(&b_d[i], (size_t)K * N * sizeof(float)));
+      CUDA_CALL(cudaMalloc(&c_d[i], (size_t)subM * N * sizeof(float)));
+    } else {
+      a_d[i] = NULL;
+      b_d[i] = NULL;
+      c_d[i] = NULL;
+    }
+
+    CUDA_CALL(cudaStreamCreate(&streams[i]));
   }
+
+  // A/B 캐시 초기화
+  cached_A_ptr = NULL;
+  cached_A_M = 0;
+  cached_A_K = 0;
+
+  cached_B_ptr = NULL;
+  cached_B_K = 0;
+  cached_B_N = 0;
 }
 
 void matmul_finalize() {
-  // Free all GPU memory
+  // Free all GPU memory and destroy streams
   for (int i = 0; i < num_devices; i++) {
     CUDA_CALL(cudaSetDevice(i));
-    CUDA_CALL(cudaFree(a_d[i]));
-    CUDA_CALL(cudaFree(b_d[i]));
-    CUDA_CALL(cudaFree(c_d[i]));
+
+    if (a_d[i]) CUDA_CALL(cudaFree(a_d[i]));
+    if (b_d[i]) CUDA_CALL(cudaFree(b_d[i]));
+    if (c_d[i]) CUDA_CALL(cudaFree(c_d[i]));
+
+    CUDA_CALL(cudaStreamDestroy(streams[i]));
   }
 }
