@@ -170,7 +170,9 @@ static float* c_d[MAX_NUM_GPU];
 static int Mbegin[MAX_NUM_GPU], Mend[MAX_NUM_GPU];
 
 // GPU당 stream (비동기 복사 + 커널 실행용)
-static cudaStream_t streams[MAX_NUM_GPU];
+static cudaStream_t h2d_streams[MAX_NUM_GPU];
+static cudaStream_t kernel_streams[MAX_NUM_GPU];
+static cudaStream_t d2h_streams[MAX_NUM_GPU];
 
 static const float* cached_B_ptr = NULL;
 static int cached_B_K = 0;
@@ -185,11 +187,11 @@ void matmul(const float* A, const float* B, float* C, int M, int N, int K) {
 
     CUDA_CALL(cudaMemcpyAsync(a_d[i], A + (size_t)Mbegin[i] * K,
                               (Mend[i] - Mbegin[i]) * K * sizeof(float),
-                              cudaMemcpyHostToDevice, streams[i]));
+                              cudaMemcpyHostToDevice, h2d_streams[i]));
 
     if (need_upload_B) {
       CUDA_CALL(cudaMemcpyAsync(b_d[i], B, (size_t)K * N * sizeof(float),
-                                cudaMemcpyHostToDevice, streams[i]));
+                                cudaMemcpyHostToDevice, h2d_streams[i]));
     }
   }
 
@@ -200,7 +202,7 @@ void matmul(const float* A, const float* B, float* C, int M, int N, int K) {
     dim3 gridDim((N + TILE_SIZE - 1) / TILE_SIZE,
                  ((Mend[i] - Mbegin[i]) + TILE_SIZE - 1) / TILE_SIZE, 1);
 
-    matmul_kernel<<<gridDim, blockDim, 0, streams[i]>>>(
+    matmul_kernel<<<gridDim, blockDim, 0, kernel_streams[i]>>>(
         a_d[i], b_d[i], c_d[i], Mend[i] - Mbegin[i], N, K);
   }
 
@@ -208,7 +210,7 @@ void matmul(const float* A, const float* B, float* C, int M, int N, int K) {
     CUDA_CALL(cudaSetDevice(i));
     CUDA_CALL(cudaMemcpyAsync(C + Mbegin[i] * N, c_d[i],
                               (Mend[i] - Mbegin[i]) * N * sizeof(float),
-                              cudaMemcpyDeviceToHost, streams[i]));
+                              cudaMemcpyDeviceToHost, d2h_streams[i]));
   }
 
   if (need_upload_B) {
@@ -218,10 +220,10 @@ void matmul(const float* A, const float* B, float* C, int M, int N, int K) {
   }
 
   // 각 GPU의 스트림을 동기화
-  for (int i = 0; i < num_devices; i++) {
-    CUDA_CALL(cudaSetDevice(i));
-    CUDA_CALL(cudaStreamSynchronize(streams[i]));
-  }
+  // for (int i = 0; i < num_devices; i++) {
+  //   CUDA_CALL(cudaSetDevice(i));
+  //   CUDA_CALL(cudaStreamSynchronize(streams[i]));
+  // }
 
   // DO NOT REMOVE; NEEDED FOR TIME MEASURE
   for (int i = 0; i < num_devices; i++) {
@@ -261,7 +263,9 @@ void matmul_initialize(int M, int N, int K) {
     CUDA_CALL(cudaMalloc(&b_d[i], K * N * sizeof(float)));
     CUDA_CALL(cudaMalloc(&c_d[i], (Mend[i] - Mbegin[i]) * N * sizeof(float)));
 
-    CUDA_CALL(cudaStreamCreate(&streams[i]));
+    CUDA_CALL(cudaStreamCreate(&h2d_streams[i]));
+    CUDA_CALL(cudaStreamCreate(&kernel_streams[i]));
+    CUDA_CALL(cudaStreamCreate(&d2h_streams[i]));
   }
 
   cached_B_ptr = NULL;
@@ -278,6 +282,8 @@ void matmul_finalize() {
     if (b_d[i]) CUDA_CALL(cudaFree(b_d[i]));
     if (c_d[i]) CUDA_CALL(cudaFree(c_d[i]));
 
-    CUDA_CALL(cudaStreamDestroy(streams[i]));
+    CUDA_CALL(cudaStreamDestroy(h2d_streams[i]));
+    CUDA_CALL(cudaStreamDestroy(kernel_streams[i]));
+    CUDA_CALL(cudaStreamDestroy(d2h_streams[i]));
   }
 }
