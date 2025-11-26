@@ -1,8 +1,8 @@
-#include "matmul_multi.h"
 #include "util.h"
 
 #include <stdio.h>
 #include <cuda_runtime.h>
+#include <omp.h>
 
 #define CUDA_CALL(f)                                                       \
   {                                                                        \
@@ -15,6 +15,7 @@
   }
 
 #define MAX_NUM_GPU 4
+#define STREAMS_PER_GPU 10
 int num_devices = 0;
 
 #define TILE_SIZE 64
@@ -170,62 +171,63 @@ static float* c_d[MAX_NUM_GPU];
 static int Mbegin[MAX_NUM_GPU], Mend[MAX_NUM_GPU];
 
 // GPU당 stream (비동기 복사 + 커널 실행용)
-static cudaStream_t h2d_streams[MAX_NUM_GPU];
-static cudaStream_t kernel_streams[MAX_NUM_GPU];
-static cudaStream_t d2h_streams[MAX_NUM_GPU];
-
-static const float* cached_B_ptr = NULL;
-static int cached_B_K = 0;
-static int cached_B_N = 0;
+// 파이프라이닝을 위해 GPU당 4개씩 운용
+static cudaStream_t streams[MAX_NUM_GPU][STREAMS_PER_GPU];
 
 void matmul(const float* A, const float* B, float* C, int M, int N, int K) {
-  int need_upload_B =
-      (cached_B_ptr != B) || (cached_B_K != K) || (cached_B_N != N);
-
+#pragma omp parallel for
+  // B는 모든 GPU에서 동일하므로 한 번만 복사, 0번 스트림으로 집어넣는다.
+  for (int i = 0; i < num_devices; i++) {
+    CUDA_CALL(cudaSetDevice(i));
+    CUDA_CALL(cudaMemcpyAsync(b_d[i], B, (size_t)K * N * sizeof(float),
+                              cudaMemcpyHostToDevice, streams[i][0]));
+  }
+#pragma omp parallel for
   for (int i = 0; i < num_devices; i++) {
     CUDA_CALL(cudaSetDevice(i));
 
-    CUDA_CALL(cudaMemcpyAsync(a_d[i], A + (size_t)Mbegin[i] * K,
-                              (Mend[i] - Mbegin[i]) * K * sizeof(float),
-                              cudaMemcpyHostToDevice, h2d_streams[i]));
+    int total_rows = Mend[i] - Mbegin[i];
+    int chunk_size =
+        (total_rows + STREAMS_PER_GPU - 1) / STREAMS_PER_GPU;  // 올림 나눗셈
 
-    if (need_upload_B) {
-      CUDA_CALL(cudaMemcpyAsync(b_d[i], B, (size_t)K * N * sizeof(float),
-                                cudaMemcpyHostToDevice, h2d_streams[i]));
+    // 데이터를 4조각(STREAMS_PER_GPU)으로 쪼개서 각자 다른 스트림에 태움
+    for (int s = 0; s < STREAMS_PER_GPU; s++) {
+      int offset_row = s * chunk_size;
+      int rows_to_do = chunk_size;
+
+      // 마지막 조각 크기 처리
+      if (offset_row >= total_rows) break;
+      if (offset_row + rows_to_do > total_rows) {
+        rows_to_do = total_rows - offset_row;
+      }
+
+      // 포인터 오프셋
+      const float* A_chunk_host = A + (size_t)(Mbegin[i] + offset_row) * K;
+      float* A_chunk_dev = a_d[i] + (size_t)offset_row * K;
+
+      float* C_chunk_dev = c_d[i] + (size_t)offset_row * N;
+      float* C_chunk_host = C + (size_t)(Mbegin[i] + offset_row) * N;
+
+      // 1. H2D (A 행렬 조각)
+      CUDA_CALL(cudaMemcpyAsync(A_chunk_dev, A_chunk_host,
+                                rows_to_do * K * sizeof(float),
+                                cudaMemcpyHostToDevice, streams[i][s]));
+
+      // 2. Kernel
+      dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y, 1);
+      dim3 gridDim((N + TILE_SIZE - 1) / TILE_SIZE,
+                   (rows_to_do + TILE_SIZE - 1) / TILE_SIZE, 1);
+
+      matmul_kernel<<<gridDim, blockDim, 0, streams[i][s]>>>(
+          A_chunk_dev, b_d[i], C_chunk_dev, rows_to_do, N, K);
+
+      // 3. D2H (C 행렬 조각)
+      CUDA_CALL(cudaMemcpyAsync(C_chunk_host, C_chunk_dev,
+                                rows_to_do * N * sizeof(float),
+                                cudaMemcpyDeviceToHost, streams[i][s]));
     }
   }
 
-  for (int i = 0; i < num_devices; i++) {
-    CUDA_CALL(cudaSetDevice(i));
-
-    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y, 1);
-    dim3 gridDim((N + TILE_SIZE - 1) / TILE_SIZE,
-                 ((Mend[i] - Mbegin[i]) + TILE_SIZE - 1) / TILE_SIZE, 1);
-
-    matmul_kernel<<<gridDim, blockDim, 0, kernel_streams[i]>>>(
-        a_d[i], b_d[i], c_d[i], Mend[i] - Mbegin[i], N, K);
-  }
-
-  for (int i = 0; i < num_devices; i++) {
-    CUDA_CALL(cudaSetDevice(i));
-    CUDA_CALL(cudaMemcpyAsync(C + Mbegin[i] * N, c_d[i],
-                              (Mend[i] - Mbegin[i]) * N * sizeof(float),
-                              cudaMemcpyDeviceToHost, d2h_streams[i]));
-  }
-
-  if (need_upload_B) {
-    cached_B_ptr = B;
-    cached_B_K = K;
-    cached_B_N = N;
-  }
-
-  // 각 GPU의 스트림을 동기화
-  // for (int i = 0; i < num_devices; i++) {
-  //   CUDA_CALL(cudaSetDevice(i));
-  //   CUDA_CALL(cudaStreamSynchronize(streams[i]));
-  // }
-
-  // DO NOT REMOVE; NEEDED FOR TIME MEASURE
   for (int i = 0; i < num_devices; i++) {
     CUDA_CALL(cudaSetDevice(i));
     CUDA_CALL(cudaDeviceSynchronize());
@@ -263,14 +265,10 @@ void matmul_initialize(int M, int N, int K) {
     CUDA_CALL(cudaMalloc(&b_d[i], K * N * sizeof(float)));
     CUDA_CALL(cudaMalloc(&c_d[i], (Mend[i] - Mbegin[i]) * N * sizeof(float)));
 
-    CUDA_CALL(cudaStreamCreate(&h2d_streams[i]));
-    CUDA_CALL(cudaStreamCreate(&kernel_streams[i]));
-    CUDA_CALL(cudaStreamCreate(&d2h_streams[i]));
+    for (int j = 0; j < STREAMS_PER_GPU; j++) {
+      CUDA_CALL(cudaStreamCreate(&streams[i][j]));
+    }
   }
-
-  cached_B_ptr = NULL;
-  cached_B_K = 0;
-  cached_B_N = 0;
 }
 
 void matmul_finalize() {
@@ -282,8 +280,8 @@ void matmul_finalize() {
     if (b_d[i]) CUDA_CALL(cudaFree(b_d[i]));
     if (c_d[i]) CUDA_CALL(cudaFree(c_d[i]));
 
-    CUDA_CALL(cudaStreamDestroy(h2d_streams[i]));
-    CUDA_CALL(cudaStreamDestroy(kernel_streams[i]));
-    CUDA_CALL(cudaStreamDestroy(d2h_streams[i]));
+    for (int j = 0; j < STREAMS_PER_GPU; j++) {
+      CUDA_CALL(cudaStreamDestroy(streams[i][j]));
+    }
   }
 }
