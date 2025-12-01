@@ -22,11 +22,150 @@ static float *x_gpu, *gate_gpu, *expert_bias_gpu, *output_gpu;
 static float **expert_w1_gpu, **expert_w2_gpu, **expert_w3_gpu;
 static float **expert_w1_gpu_ptrs, **expert_w2_gpu_ptrs, **expert_w3_gpu_ptrs;
 static int g_num_experts = 0;
+static const int BLOCK_SIZE = 16;
 
 // MoE configuration flags (match src/model.cu behavior)
 static const float ROUTED_SCALING_FACTOR = 1.0f;
 static const bool NORM_TOPK_PROB = true;
 static const bool USE_EXPERT_BIAS = true;
+
+__device__ inline float sigmoidf(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__global__ void matmul_kernel(const float* A, const float* B, float* C,
+                              int M, int N, int K) {
+    int row = blockIdx.y * BLOCK_SIZE + threadIdx.y;
+    int col = blockIdx.x * BLOCK_SIZE + threadIdx.x;
+    float val = 0.0f;
+    for (int k = 0; k < K; ++k) {
+        float a = (row < M) ? A[row * K + k] : 0.0f;
+        float b = (col < N) ? B[col * K + k] : 0.0f;
+        val += a * b;
+    }
+    if (row < M && col < N) C[row * N + col] = val;
+}
+
+__global__ void route_topk_kernel(const float* __restrict__ router_logits,
+                                  const float* __restrict__ expert_bias,
+                                  int* __restrict__ topk_idx,
+                                  float* __restrict__ topk_weight,
+                                  int num_experts,
+                                  int num_experts_per_tok) {
+    int t = blockIdx.x;
+    if (threadIdx.x > 0) return;
+
+    // local buffers on stack (num_experts is small)
+    float weights[64];
+    float scores[64];
+
+    for (int e = 0; e < num_experts; ++e) {
+        float logit = router_logits[t * num_experts + e];
+        float w = sigmoidf(logit);
+        weights[e] = w;
+        float score = USE_EXPERT_BIAS ? (w + expert_bias[e]) : w;
+        scores[e] = score;
+    }
+
+    // select top-k
+    float selected_w[8];
+    for (int k = 0; k < num_experts_per_tok; ++k) {
+        int best = -1;
+        float best_score = -1e20f;
+        for (int e = 0; e < num_experts; ++e) {
+            if (scores[e] > best_score) {
+                best_score = scores[e];
+                best = e;
+            }
+        }
+        topk_idx[t * num_experts_per_tok + k] = best;
+        selected_w[k] = weights[best];
+        scores[best] = -1e20f; // mark used
+    }
+
+    if (NORM_TOPK_PROB) {
+        float sum = 0.0f;
+        for (int k = 0; k < num_experts_per_tok; ++k) sum += selected_w[k];
+        if (sum > 1e-6f) {
+            for (int k = 0; k < num_experts_per_tok; ++k) selected_w[k] /= sum;
+        }
+    }
+
+    for (int k = 0; k < num_experts_per_tok; ++k) {
+        topk_weight[t * num_experts_per_tok + k] = selected_w[k] * ROUTED_SCALING_FACTOR;
+    }
+}
+
+__global__ void compute_w1_w3_kernel(const float* __restrict__ x,
+                                     float** __restrict__ w1_ptrs,
+                                     float** __restrict__ w3_ptrs,
+                                     const int* __restrict__ topk_idx,
+                                     float* __restrict__ w1_out,
+                                     float* __restrict__ w3_out,
+                                     int hidden_size,
+                                     int expert_hidden_size,
+                                     int num_experts_per_tok) {
+    int tok_k = blockIdx.x;
+    int token = tok_k / num_experts_per_tok;
+    int k = tok_k % num_experts_per_tok;
+    int expert = topk_idx[token * num_experts_per_tok + k];
+    const float* x_ptr = x + token * hidden_size;
+
+    for (int d = threadIdx.x; d < expert_hidden_size; d += blockDim.x) {
+        const float* w1 = w1_ptrs[expert] + d * hidden_size;
+        const float* w3 = w3_ptrs[expert] + d * hidden_size;
+
+        float s1 = 0.0f;
+        float s3 = 0.0f;
+        for (int h = 0; h < hidden_size; ++h) {
+            float xv = x_ptr[h];
+            s1 += w1[h] * xv;
+            s3 += w3[h] * xv;
+        }
+
+        int base = tok_k * expert_hidden_size + d;
+        w1_out[base] = s1;
+        w3_out[base] = s3;
+    }
+}
+
+__global__ void gate_kernel(const float* __restrict__ w1_out,
+                            const float* __restrict__ w3_out,
+                            float* __restrict__ gate_out,
+                            int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float v1 = w1_out[idx];
+    float v3 = w3_out[idx];
+    gate_out[idx] = (v1 / (1.0f + expf(-v1))) * v3; // silu(v1) * v3
+}
+
+__global__ void finalize_output_kernel(const float* __restrict__ x,
+                                       float** __restrict__ w2_ptrs,
+                                       const int* __restrict__ topk_idx,
+                                       const float* __restrict__ topk_weight,
+                                       const float* __restrict__ gate_out,
+                                       float* __restrict__ output,
+                                       int hidden_size,
+                                       int expert_hidden_size,
+                                       int num_experts_per_tok) {
+    int token = blockIdx.x;
+    for (int h = threadIdx.x; h < hidden_size; h += blockDim.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < num_experts_per_tok; ++k) {
+            int expert = topk_idx[token * num_experts_per_tok + k];
+            float weight = topk_weight[token * num_experts_per_tok + k];
+            const float* w2 = w2_ptrs[expert] + h * expert_hidden_size;
+            const float* gate = gate_out + (token * num_experts_per_tok + k) * expert_hidden_size;
+            float sum = 0.0f;
+            for (int d = 0; d < expert_hidden_size; ++d) {
+                sum += w2[d] * gate[d];
+            }
+            acc += weight * sum;
+        }
+        output[token * hidden_size + h] = acc;
+    }
+}
 
 void moe_initialize(int batch, int seq_len, int hidden_size, int num_experts, 
                    int num_experts_per_tok, int expert_hidden_size,
@@ -82,7 +221,54 @@ void moe(float *x, float *gate, float **expert_w1, float **expert_w2, float **ex
     CHECK_CUDA(cudaMemcpy(x_gpu, x, num_tokens * hidden_size * sizeof(float), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemset(output_gpu, 0, num_tokens * hidden_size * sizeof(float)));
     
-    // TODO: Implement MoE operation
+    // Temporary buffers
+    float *router_logits_gpu;
+    int *topk_idx_gpu;
+    float *topk_weight_gpu;
+    float *w1_out_gpu, *w3_out_gpu, *gate_out_gpu;
+
+    CHECK_CUDA(cudaMalloc(&router_logits_gpu, num_tokens * num_experts * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&topk_idx_gpu, num_tokens * num_experts_per_tok * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&topk_weight_gpu, num_tokens * num_experts_per_tok * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&w1_out_gpu, num_tokens * num_experts_per_tok * expert_hidden_size * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&w3_out_gpu, num_tokens * num_experts_per_tok * expert_hidden_size * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&gate_out_gpu, num_tokens * num_experts_per_tok * expert_hidden_size * sizeof(float)));
+
+    // router logits = x @ gate^T
+    dim3 block(BLOCK_SIZE, BLOCK_SIZE);
+    dim3 grid((num_experts + BLOCK_SIZE - 1) / BLOCK_SIZE,
+              (num_tokens + BLOCK_SIZE - 1) / BLOCK_SIZE);
+    matmul_kernel<<<grid, block>>>(x_gpu, gate_gpu, router_logits_gpu,
+                                   num_tokens, num_experts, hidden_size);
+
+    // route + topk
+    route_topk_kernel<<<num_tokens, 1>>>(router_logits_gpu, expert_bias_gpu,
+                                         topk_idx_gpu, topk_weight_gpu,
+                                         num_experts, num_experts_per_tok);
+
+    // w1, w3 projections for selected experts
+    int tokk = num_tokens * num_experts_per_tok;
+    int threads_eh = expert_hidden_size;
+    if (threads_eh > 256) threads_eh = 256;
+    compute_w1_w3_kernel<<<tokk, threads_eh>>>(x_gpu, expert_w1_gpu_ptrs, expert_w3_gpu_ptrs,
+                                               topk_idx_gpu, w1_out_gpu, w3_out_gpu,
+                                               hidden_size, expert_hidden_size, num_experts_per_tok);
+
+    // gate_out = silu(w1_out) * w3_out
+    int total_gate = tokk * expert_hidden_size;
+    gate_kernel<<<(total_gate + 255) / 256, 256>>>(w1_out_gpu, w3_out_gpu, gate_out_gpu, total_gate);
+
+    // final output accumulation
+    finalize_output_kernel<<<num_tokens, 256>>>(x_gpu, expert_w2_gpu_ptrs, topk_idx_gpu,
+                                                topk_weight_gpu, gate_out_gpu, output_gpu,
+                                                hidden_size, expert_hidden_size, num_experts_per_tok);
+
+    CHECK_CUDA(cudaFree(router_logits_gpu));
+    CHECK_CUDA(cudaFree(topk_idx_gpu));
+    CHECK_CUDA(cudaFree(topk_weight_gpu));
+    CHECK_CUDA(cudaFree(w1_out_gpu));
+    CHECK_CUDA(cudaFree(w3_out_gpu));
+    CHECK_CUDA(cudaFree(gate_out_gpu));
     
     // Copy output back to host
     CHECK_CUDA(cudaMemcpy(output, output_gpu, num_tokens * hidden_size * sizeof(float), cudaMemcpyDeviceToHost));
