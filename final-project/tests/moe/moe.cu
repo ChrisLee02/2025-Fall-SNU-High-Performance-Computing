@@ -22,7 +22,6 @@ static float *x_gpu, *gate_gpu, *expert_bias_gpu, *output_gpu;
 static float **expert_w1_gpu, **expert_w2_gpu, **expert_w3_gpu;
 static float **expert_w1_gpu_ptrs, **expert_w2_gpu_ptrs, **expert_w3_gpu_ptrs;
 static int g_num_experts = 0;
-static const int BLOCK_SIZE = 16;
 
 // MoE configuration flags (match src/model.cu behavior)
 static const float ROUTED_SCALING_FACTOR = 1.0f;
@@ -33,17 +32,44 @@ __device__ inline float sigmoidf(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-__global__ void matmul_kernel(const float* A, const float* B, float* C,
-                              int M, int N, int K) {
-    int row = blockIdx.y * BLOCK_SIZE + threadIdx.y;
-    int col = blockIdx.x * BLOCK_SIZE + threadIdx.x;
-    float val = 0.0f;
-    for (int k = 0; k < K; ++k) {
-        float a = (row < M) ? A[row * K + k] : 0.0f;
-        float b = (col < N) ? B[col * K + k] : 0.0f;
-        val += a * b;
+#define TILE_SIZE 32
+__global__ void matmul_BT_kernel(const float* A,
+                                 const float* B,
+                                 float* C,
+                                 int M, int N, int K)
+{
+    __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
+    __shared__ float B_Tile[TILE_SIZE][TILE_SIZE];
+
+    int row = blockIdx.y * TILE_SIZE + threadIdx.y;
+    int col = blockIdx.x * TILE_SIZE + threadIdx.x;
+
+    float sum = 0.0f;
+
+    for (int t = 0; t < (K + TILE_SIZE - 1) / TILE_SIZE; t++) {
+        int A_col = t * TILE_SIZE + threadIdx.x;
+        int B_col = t * TILE_SIZE + threadIdx.y;
+
+        if (row < M && A_col < K)
+            A_Tile[threadIdx.y][threadIdx.x] = A[row * K + A_col];
+        else
+            A_Tile[threadIdx.y][threadIdx.x] = 0.0f;
+
+        if (col < N && B_col < K)
+            B_Tile[threadIdx.y][threadIdx.x] = B[col * K + B_col];
+        else
+            B_Tile[threadIdx.y][threadIdx.x] = 0.0f;
+
+        __syncthreads();
+
+        for (int k = 0; k < TILE_SIZE; k++)
+            sum += A_Tile[threadIdx.y][k] * B_Tile[k][threadIdx.x];
+
+        __syncthreads();
     }
-    if (row < M && col < N) C[row * N + col] = val;
+
+    if (row < M && col < N)
+        C[row * N + col] = sum;
 }
 
 __global__ void route_topk_kernel(const float* __restrict__ router_logits,
@@ -235,10 +261,10 @@ void moe(float *x, float *gate, float **expert_w1, float **expert_w2, float **ex
     CHECK_CUDA(cudaMalloc(&gate_out_gpu, num_tokens * num_experts_per_tok * expert_hidden_size * sizeof(float)));
 
     // router logits = x @ gate^T
-    dim3 block(BLOCK_SIZE, BLOCK_SIZE);
-    dim3 grid((num_experts + BLOCK_SIZE - 1) / BLOCK_SIZE,
-              (num_tokens + BLOCK_SIZE - 1) / BLOCK_SIZE);
-    matmul_kernel<<<grid, block>>>(x_gpu, gate_gpu, router_logits_gpu,
+    dim3 block(TILE_SIZE, TILE_SIZE);
+    dim3 grid((num_experts + TILE_SIZE - 1) / TILE_SIZE,
+              (num_tokens + TILE_SIZE - 1) / TILE_SIZE);
+    matmul_BT_kernel<<<grid, block>>>(x_gpu, gate_gpu, router_logits_gpu,
                                    num_tokens, num_experts, hidden_size);
 
     // route + topk

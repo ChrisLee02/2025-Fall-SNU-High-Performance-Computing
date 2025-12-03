@@ -14,311 +14,105 @@
     }                                                                 \
   } while (0)
 
-#define TILE_SIZE 64
-#define MICRO_TILE_M 8
-#define MICRO_TILE_N 4
-#define THREADS_PER_BLOCK_Y (TILE_SIZE / MICRO_TILE_M)
-#define THREADS_PER_BLOCK_X (TILE_SIZE / MICRO_TILE_N)
+#define TILE_SIZE 32
 
-__global__ void matmul_kernel(const float* A, const float* B, float* C, int M,
-                              int N, int K) {
-  __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
-  __shared__ float B_Tile[TILE_SIZE][TILE_SIZE];
+__global__ void matmul_kernel(const float* A, const float* B, float* C,
+                              int M, int N, int K) {
+    __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
+    __shared__ float B_Tile[TILE_SIZE][TILE_SIZE];
 
-  // matrix[row][col], idx.x -> col
+    int row = blockIdx.y * TILE_SIZE + threadIdx.y;
+    int col = blockIdx.x * TILE_SIZE + threadIdx.x;
 
-  // block 하나가 TILE_SIZE x TILE_SIZE C 행렬의 타일을 계산
-  // blockIdx x,y -> C[blockIdx.y * TILE_SIZE : (blockIdx.y + 1) * TILE_SIZE][
-  //                 blockIdx.x * TILE_SIZE : (blockIdx.x + 1) * TILE_SIZE] 를
-  //                 계산함
-  // 한 블럭 내에서 threadIdx x,y -> MICRO_TILE_M x MICRO_TILE_N C 행렬의
-  // 마이크로 타일을 계산
+    float sum = 0.0f;
 
-  const int block_global_row_base = blockIdx.y * TILE_SIZE;
-  const int block_global_col_base = blockIdx.x * TILE_SIZE;
-  const int thread_tile_row_base = threadIdx.y * MICRO_TILE_M;
-  const int thread_tile_col_base = threadIdx.x * MICRO_TILE_N;
-  const int thread_global_row_base =
-      block_global_row_base + thread_tile_row_base;
-  const int thread_global_col_base =
-      block_global_col_base + thread_tile_col_base;
+    for (int t = 0; t < (K + TILE_SIZE - 1) / TILE_SIZE; t++) {
+        int A_col = t * TILE_SIZE + threadIdx.x;
+        int B_row = t * TILE_SIZE + threadIdx.y;
 
-  float accum[MICRO_TILE_M][MICRO_TILE_N];
+        if (row < M && A_col < K)
+            A_Tile[threadIdx.y][threadIdx.x] = A[row * K + A_col];
+        else
+            A_Tile[threadIdx.y][threadIdx.x] = 0.0f;
 
-#pragma unroll
-  for (int mtile_row = 0; mtile_row < MICRO_TILE_M; ++mtile_row) {
-#pragma unroll
-    for (int mtile_col = 0; mtile_col < MICRO_TILE_N; ++mtile_col) {
-      accum[mtile_row][mtile_col] = 0.0f;
-    }
-  }
+        if (col < N && B_row < K)
+            B_Tile[threadIdx.y][threadIdx.x] = B[B_row * N + col];
+        else
+            B_Tile[threadIdx.y][threadIdx.x] = 0.0f;
 
-  const int K_tiled_num = (K + TILE_SIZE - 1) / TILE_SIZE;
+        __syncthreads();
 
-  for (int K_tile_idx = 0; K_tile_idx < K_tiled_num; ++K_tile_idx) {
-    /* A[block_global_row_base:block_global_row_base + TILE_SIZE]
-        [k_tile_base:k_tile_base + TILE_SIZE]
-       B[k_tile_base:k_tile_base + TILE_SIZE]
-        [block_global_col_base:block_global_col_base + TILE_SIZE]
-       만큼을 가져온다.
-    */
-    const int k_tile_base = K_tile_idx * TILE_SIZE;
-
-    // 여기서는 하나의 스레드가 4*8 크기의 microtile을 불러온다.
-    for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M;
-         ++mtile_row_offset) {
-      // row 하나에 대해 8개의 col을 4개씩 묶어서 불러온다.
-      // threadIdx.x == 0 인 스레드는 0~3, 16~19 col을 불러온다
-      for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE;
-           tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
-        int global_row = thread_global_row_base + mtile_row_offset;
-        int tile_row = thread_tile_row_base + mtile_row_offset;
-        int global_vec_col = k_tile_base + tile_vec_col;
-
-        if (global_row < M && global_vec_col + 3 < K) {
-          const float4* srcA = reinterpret_cast<const float4*>(
-              &A[global_row * K + global_vec_col]);
-          float4* dstA =
-              reinterpret_cast<float4*>(&A_Tile[tile_row][tile_vec_col]);
-          *dstA = *srcA;
-        } else {
-#pragma unroll
-          for (int lane = 0; lane < 4; ++lane) {
-            int global_col = global_vec_col + lane;
-            int tile_col = tile_vec_col + lane;
-            A_Tile[tile_row][tile_col] = (global_row < M && global_col < K)
-                                             ? A[global_row * K + global_col]
-                                             : 0.0f;
-          }
+        for (int k = 0; k < TILE_SIZE; k++) {
+            sum += A_Tile[threadIdx.y][k] * B_Tile[k][threadIdx.x];
         }
-      }
+
+        __syncthreads();
     }
 
-    for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M;
-         ++mtile_row_offset) {
-      for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE;
-           tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
-        int tile_row = thread_tile_row_base + mtile_row_offset;
-        int global_row = k_tile_base + tile_row;
-        int global_vec_col = block_global_col_base + tile_vec_col;
-        if (global_row < K && global_vec_col + 3 < N) {
-          const float4* src = reinterpret_cast<const float4*>(
-              &B[global_row * N + global_vec_col]);
-          float4* dst =
-              reinterpret_cast<float4*>(&B_Tile[tile_row][tile_vec_col]);
-          *dst = *src;
-        } else {
-#pragma unroll
-          for (int lane = 0; lane < 4; ++lane) {
-            int global_col = global_vec_col + lane;
-            int tile_col = tile_vec_col + lane;
-
-            B_Tile[tile_row][tile_col] = (global_row < K && global_col < N)
-                                             ? B[global_row * N + global_col]
-                                             : 0.0f;
-          }
-        }
-      }
-    }
-
-    __syncthreads();
-
-#pragma unroll
-    for (int k = 0; k < TILE_SIZE; ++k) {
-      float bFrag[MICRO_TILE_N];
-#pragma unroll
-      for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-        bFrag[ni] = B_Tile[k][thread_tile_col_base + ni];
-      }
-
-#pragma unroll
-      for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-        float aVal = A_Tile[thread_tile_row_base + mi][k];
-#pragma unroll
-        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-          accum[mi][ni] += aVal * bFrag[ni];
-        }
-      }
-    }
-
-    __syncthreads();
-  }
-
-#pragma unroll
-  for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-    int globalRow = thread_global_row_base + mi;
-    if (globalRow >= M) continue;
-#pragma unroll
-    for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-      int globalCol = thread_global_col_base + ni;
-      if (globalCol < N) {
-        C[globalRow * N + globalCol] = accum[mi][ni];
-      }
-    }
-  }
+    if (row < M && col < N)
+        C[row * N + col] = sum;
 }
 
 __global__ void matmul_BT_kernel(const float* A,
-                                  const float* B,
-                                  float* C,
-                                  int M, int N, int K) 
+                                 const float* B,
+                                 float* C,
+                                 int M, int N, int K)
 {
     __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
     __shared__ float B_Tile[TILE_SIZE][TILE_SIZE];
 
-    const int block_global_row_base = blockIdx.y * TILE_SIZE;
-    const int block_global_col_base = blockIdx.x * TILE_SIZE;
-    const int thread_tile_row_base = threadIdx.y * MICRO_TILE_M;
-    const int thread_tile_col_base = threadIdx.x * MICRO_TILE_N;
-    const int thread_global_row_base = block_global_row_base + thread_tile_row_base;
-    const int thread_global_col_base = block_global_col_base + thread_tile_col_base;
+    int row = blockIdx.y * TILE_SIZE + threadIdx.y;
+    int col = blockIdx.x * TILE_SIZE + threadIdx.x;
 
-    float accum[MICRO_TILE_M][MICRO_TILE_N];
+    float sum = 0.0f;
 
-#pragma unroll
-    for (int mi = 0; mi < MICRO_TILE_M; ++mi)
-#pragma unroll
-        for (int ni = 0; ni < MICRO_TILE_N; ++ni)
-            accum[mi][ni] = 0.0f;
+    for (int t = 0; t < (K + TILE_SIZE - 1) / TILE_SIZE; t++) {
+        int A_col = t * TILE_SIZE + threadIdx.x;
+        int B_col = t * TILE_SIZE + threadIdx.y;
 
-    const int K_tiled_num = (K + TILE_SIZE - 1) / TILE_SIZE;
+        if (row < M && A_col < K)
+            A_Tile[threadIdx.y][threadIdx.x] = A[row * K + A_col];
+        else
+            A_Tile[threadIdx.y][threadIdx.x] = 0.0f;
 
-    for (int K_tile_idx = 0; K_tile_idx < K_tiled_num; ++K_tile_idx) {
-        const int k_tile_base = K_tile_idx * TILE_SIZE;
-
-        // ----------------------------
-        // Load A tile
-        // ----------------------------
-        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
-            for (int tile_vec_col = threadIdx.x * 4;
-                 tile_vec_col < TILE_SIZE;
-                 tile_vec_col += 4 * THREADS_PER_BLOCK_X) 
-            {
-                int global_row = thread_global_row_base + mtile_row_offset;
-                int tile_row   = thread_tile_row_base + mtile_row_offset;
-                int global_vec_col = k_tile_base + tile_vec_col;
-
-                if (global_row < M && global_vec_col + 3 < K) {
-                    const float4* src = reinterpret_cast<const float4*>(
-                        &A[global_row * K + global_vec_col]);
-                    float4* dst = reinterpret_cast<float4*>(
-                        &A_Tile[tile_row][tile_vec_col]);
-                    *dst = *src;
-                } else {
-#pragma unroll
-                    for (int lane = 0; lane < 4; ++lane) {
-                        int gc = global_vec_col + lane;
-                        int tc = tile_vec_col + lane;
-                        A_Tile[tile_row][tc] =
-                            (global_row < M && gc < K) ? A[global_row * K + gc] : 0.0f;
-                    }
-                }
-            }
-        }
-
-        // ----------------------------
-        // Load Bᵀ tile = B[N][K]
-        // ----------------------------
-        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
-            for (int tile_vec_col = threadIdx.x * 4;
-                 tile_vec_col < TILE_SIZE;
-                 tile_vec_col += 4 * THREADS_PER_BLOCK_X) 
-            {
-                int tile_row = thread_tile_row_base + mtile_row_offset;
-
-                int global_row_B = block_global_col_base + tile_row;
-
-                int global_vec_col = k_tile_base + tile_vec_col;
-
-                if (global_row_B < N && global_vec_col + 3 < K) {
-                    const float4* src = reinterpret_cast<const float4*>(
-                        &B[global_row_B * K + global_vec_col]);
-                    float4* dst = reinterpret_cast<float4*>(
-                        &B_Tile[tile_row][tile_vec_col]);
-                    *dst = *src;
-                } else {
-#pragma unroll
-                    for (int lane = 0; lane < 4; ++lane) {
-                        int gc = global_vec_col + lane;
-                        int tc = tile_vec_col + lane;
-
-                        B_Tile[tile_row][tc] =
-                            (global_row_B < N && gc < K)
-                                ? B[global_row_B * K + gc]
-                                : 0.0f;
-                    }
-                }
-            }
-        }
+        if (col < N && B_col < K)
+            B_Tile[threadIdx.y][threadIdx.x] = B[col * K + B_col];
+        else
+            B_Tile[threadIdx.y][threadIdx.x] = 0.0f;
 
         __syncthreads();
 
-        // ----------------------------
-        // Compute accumulation
-        // ----------------------------
-#pragma unroll
-        for (int k = 0; k < TILE_SIZE; ++k) {
-            float bFrag[MICRO_TILE_N];
-
-#pragma unroll
-            for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-                bFrag[ni] = B_Tile[thread_tile_col_base + ni][k];
-            }
-
-#pragma unroll
-            for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-                float aVal = A_Tile[thread_tile_row_base + mi][k];
-#pragma unroll
-                for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-                    accum[mi][ni] += aVal * bFrag[ni];
-                }
-            }
-        }
+        for (int k = 0; k < TILE_SIZE; k++)
+            sum += A_Tile[threadIdx.y][k] * B_Tile[k][threadIdx.x];
 
         __syncthreads();
     }
 
-    // ----------------------------
-    // Store results C(row,col)
-    // ----------------------------
-#pragma unroll
-    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-        int gr = thread_global_row_base + mi;
-        if (gr >= M) continue;
-#pragma unroll
-        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-            int gc = thread_global_col_base + ni;
-            if (gc < N) {
-                C[gr * N + gc] = accum[mi][ni];
-            }
-        }
-    }
+    if (row < M && col < N)
+        C[row * N + col] = sum;
 }
 
+
 __global__ void rmsnorm_kernel(
-    const float* __restrict__ x,      // [tokens, num_heads, head_dim]
-    const float* __restrict__ weight, // [head_dim]
+    const float* __restrict__ x,      
+    const float* __restrict__ norm_weight, 
     float* __restrict__ out,
     int head_dim)
 {
-    // one block = one (token, head) vector
     int token_head_idx = blockIdx.x;
-    int tid = threadIdx.x; // 0 ~ head_dim-1
-
+    int tid = threadIdx.x; 
+    
     x     += token_head_idx * head_dim;
     out   += token_head_idx * head_dim;
 
-    // 1. compute sum of squares
     float val = (tid < head_dim) ? x[tid] : 0.0f;
     float sq = val * val;
 
-    // warp reduction (head_dim = 64, fits in 2 warps)
     __shared__ float shmem[64];
 
     shmem[tid] = sq;
     __syncthreads();
 
-    // reduction in shared memory
     for (int stride = head_dim / 2; stride > 0; stride >>= 1) {
         if (tid < stride) {
             shmem[tid] += shmem[tid + stride];
@@ -328,9 +122,8 @@ __global__ void rmsnorm_kernel(
 
     float rms = rsqrtf(shmem[0] / head_dim + 1e-5f);
 
-    // 2. normalize + scale
     if (tid < head_dim) {
-        out[tid] = val * rms * weight[tid];
+        out[tid] = val * rms * norm_weight[tid];
     }
 }
 
@@ -344,13 +137,10 @@ __global__ void rope_kernel(
     int head_dim
 )
 {
-    // block -> B, H, S
-    // Input indexing: [B, S, H, D]
-    // Output indexing: [B, H, S, D]
     int batch_idx = blockIdx.x;
     int head_idx = blockIdx.y;
     int seq_idx = blockIdx.z;
-    int tid = threadIdx.x; // 0 ~ head_dim/2-1
+    int tid = threadIdx.x;
 
     int idx_in = 
         batch_idx * (seq_len * num_heads * head_dim) +
@@ -369,142 +159,145 @@ __global__ void rope_kernel(
 }
 
 __global__ void gqa_repeat_kernel(
-    const float* __restrict__ k_in,   // [B, num_kv_heads, S, D]
-    const float* __restrict__ v_in,   // [B, S, num_kv_heads, D]
-    float* __restrict__ k_out,        // [B, num_heads, S, D]
-    float* __restrict__ v_out,        // [B, num_heads, S, D]
+    const float* __restrict__ k_in,  
+    const float* __restrict__ v_in,  
+    float* __restrict__ k_out,       
+    float* __restrict__ v_out,      
     int batch,
     int seq_len,
     int num_heads,
     int num_kv_heads,
-    int num_kv_groups,  // = num_heads / num_kv_heads
+    int num_kv_groups,
     int head_dim)
 {
-    int b  = blockIdx.x;
-    int h  = blockIdx.y;  // kv head index
-    int s  = blockIdx.z;
-    int d  = threadIdx.x;
+    int b = blockIdx.x;  
+    int out_h = blockIdx.y;
+    int s = blockIdx.z;   
+    int d = threadIdx.x;
 
     if (d >= head_dim) return;
 
-    // index for K input: [B, H_kv, S, D]
+    int kv_h = out_h / num_kv_groups;
+
+    /* 
+        int idx_in = 
+            b * num_kv_heads * seq_len * head_dim + 
+            h * seq_len * head_dim + 
+            s * head_dim + 
+            d;
+        int idx_out = 
+            b * num_heads * seq_len * head_dim + 
+            out_h * seq_len * head_dim + 
+            s * head_dim + 
+            d;
+
+        k_repeated[idx_out] = k[idx_in];
+                        
+        int v_idx_in = 
+            b * seq_len * num_kv_heads * head_dim + 
+            s * num_kv_heads * head_dim + 
+            h * head_dim + 
+            d;
+        v_repeated[idx_out] = v_proj_out[v_idx_in];
+    */
     int idx_k_in =
         b * (num_kv_heads * seq_len * head_dim) +
-        h * (seq_len * head_dim) +
+        kv_h * (seq_len * head_dim) +
         s * head_dim +
         d;
 
-        
-        // index for V input: [B, S, H_kv, D]
     int idx_v_in =
         b * (seq_len * num_kv_heads * head_dim) +
         s * (num_kv_heads * head_dim) +
-        h * head_dim +
+        kv_h * head_dim +
         d;
-        
     
+    int idx_out =
+        b * (num_heads * seq_len * head_dim) +
+        out_h * (seq_len * head_dim) +
+        s * head_dim +
+        d;
+
     float k_val = k_in[idx_k_in];
     float v_val = v_in[idx_v_in];
 
-    // repeat K/V num_kv_groups times
-    for (int r = 0; r < num_kv_groups; r++) {
-        int out_h = h * num_kv_groups + r;  // repeated head index
-
-        // index for output: [B, H_out, S, D]
-        int idx_out =
-            b * (num_heads * seq_len * head_dim) +
-            out_h * (seq_len * head_dim) +
-            s * head_dim +
-            d;
-
-        k_out[idx_out] = k_val;
-        v_out[idx_out] = v_val;
-    }
+    k_out[idx_out] = k_val;
+    v_out[idx_out] = v_val;
 }
 
-// --------------------------------------------------------------------------
-// Helper Kernels: Softmax & Transpose
-// --------------------------------------------------------------------------
+__global__ void apply_scale_kernel(
+    float* scores,
+    int seq_len,
+    float scale)
+{
+    int head = blockIdx.x;
+    int row  = blockIdx.y;
+    int col  = threadIdx.x + blockDim.x * blockIdx.z;
 
-// Causal Masking + Softmax Kernel
-// Grid: (batch * num_heads, seq_len)
-// Block: (TILE_SIZE or suitable size like 128/256)
-__global__ void causal_softmax_kernel(float* attn_scores, int seq_len, float scale) {
-    // blockIdx.x = batch * num_heads의 인덱스
-    // blockIdx.y = 현재 처리 중인 Query의 row (0 ~ seq_len-1)
+    if (col >= seq_len) return;
+
+    int idx = 
+        head * seq_len * seq_len +
+        row  * seq_len +
+        col;
     
-    int batch_head_idx = blockIdx.x;
-    int row = blockIdx.y;
+    scores[idx] *= scale;
+}
+
+__global__ void causal_softmax_kernel(
+    float* scores,
+    int seq_len)
+{
+    int bh = blockIdx.x;   
+    int row = blockIdx.y; 
     int tid = threadIdx.x;
 
-    // 해당 헤드의 Score 매트릭스 시작 지점으로 이동
-    // attn_scores shape: [Batch * Num_Heads, Seq_Len, Seq_Len]
-    float* score_row = attn_scores + (batch_head_idx * seq_len * seq_len) + (row * seq_len);
+    int base_idx = 
+        bh * seq_len * seq_len +
+        row * seq_len;
 
-    // 1. Max Finding (for numerical stability)
-    float local_max = -1e20f;
-    for (int col = tid; col < seq_len; col += blockDim.x) {
-        if (col <= row) { // Causal Mask: 현재 row보다 뒤쪽 토큰은 볼 수 없음
-            local_max = fmaxf(local_max, score_row[col] * scale);
-        }
+    for (int j = tid; j < seq_len; j += blockDim.x) {
+        if (j > row)
+            scores[base_idx + j] = -INFINITY;
     }
+    __syncthreads();
 
-    // Warp Reduction for Max
-    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
-        local_max = fmaxf(local_max, __shfl_down_sync(0xffffffff, local_max, offset));
-    }
-    
-    // Block Reduction via Shared Memory
     __shared__ float s_max;
-    if (tid == 0) s_max = -1e20f;
-    __syncthreads();
 
-    if ((threadIdx.x & 31) == 0) { // 각 워프의 첫 스레드가 기록 (atomicMax가 안전하나 여기선 간단히)
-        atomicMax((int*)&s_max, __float_as_int(local_max)); 
-        // 주의: atomicMax는 int만 지원하므로 비트 변환 사용. 음수 처리에 주의 필요하나 
-        // Softmax max값은 보통 큰 문제 없음. 엄밀하게는 loop reduction이 필요함.
-    }
-    __syncthreads();
-    float global_max = s_max;
-
-    // 2. Exponentiation & Sum
-    float local_sum = 0.0f;
-    for (int col = tid; col < seq_len; col += blockDim.x) {
-        if (col <= row) {
-            float val = expf(score_row[col] * scale - global_max);
-            score_row[col] = val; // 값 덮어쓰기
-            local_sum += val;
-        } else {
-            score_row[col] = 0.0f; // 마스킹 된 부분은 0 (확률 0)
+    if (tid == 0) {
+        float max_val = scores[base_idx + 0];
+        for (int j = 1; j < seq_len; j++) {
+            if (scores[base_idx + j] > max_val)
+                max_val = scores[base_idx + j];
         }
+        s_max = max_val;
     }
+    __syncthreads();
 
-    // Warp Reduction for Sum
-    for (int offset = warpSize / 2; offset > 0; offset /= 2) {
-        local_sum += __shfl_down_sync(0xffffffff, local_sum, offset);
-    }
+    float max_val = s_max;
 
     __shared__ float s_sum;
-    if (tid == 0) s_sum = 0.0f;
-    __syncthreads();
-    
-    if ((threadIdx.x & 31) == 0) {
-        atomicAdd(&s_sum, local_sum);
+
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int j = 0; j < seq_len; j++) {
+            float v = expf(scores[base_idx + j] - max_val);
+            scores[base_idx + j] = v;
+            sum += v;
+        }
+        s_sum = sum;
     }
     __syncthreads();
-    float global_sum = s_sum;
 
-    // 3. Normalize
-    float inv_sum = 1.0f / (global_sum + 1e-6f);
-    for (int col = tid; col < seq_len; col += blockDim.x) {
-        if (col <= row) {
-            score_row[col] *= inv_sum;
-        }
+    float sum = s_sum;
+    float inv_sum = 1.0f / (sum + 1e-6f);
+
+    
+    for (int j = tid; j < seq_len; j += blockDim.x) {
+        scores[base_idx + j] *= inv_sum;
     }
 }
 
-// Transpose Kernel: [B, H, S, D] -> [B, S, H, D]
-// 이를 통해 Output Projection (Linear Layer)에서 연속된 메모리 접근이 가능해짐
 __global__ void transpose_BHSD_to_BSHD(const float* __restrict__ src,
                                        float* __restrict__ dst,
                                        int batch, int heads, int seq_len, int head_dim) {
@@ -512,7 +305,6 @@ __global__ void transpose_BHSD_to_BSHD(const float* __restrict__ src,
     int total_elements = batch * heads * seq_len * head_dim;
     
     if (idx < total_elements) {
-        // Source index parsing: [b, h, s, d]
         int d = idx % head_dim;
         int tmp = idx / head_dim;
         int s = tmp % seq_len;
@@ -520,8 +312,6 @@ __global__ void transpose_BHSD_to_BSHD(const float* __restrict__ src,
         int h = tmp % heads;
         int b = tmp / heads;
 
-        // Destination index calculation: [b, s, h, d]
-        // stride: B*(S*H*D) + S*(H*D) + H*(D) + d
         int out_idx = b * (seq_len * heads * head_dim) + 
                       s * (heads * head_dim) + 
                       h * head_dim + 
@@ -564,7 +354,7 @@ void attn_initialize(int batch, int seq_len, int num_heads, int head_dim, int nu
     CHECK_CUDA(cudaMalloc(&q_transposed_gpu, batch * num_heads * seq_len * head_dim * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&k_transposed_gpu, batch * num_kv_heads * seq_len * head_dim * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&k_repeated_gpu, batch * num_heads * seq_len * head_dim * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&v_transposed_gpu, batch * num_kv_heads * seq_len * head_dim * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&v_transposed_gpu, batch * num_heads * seq_len * head_dim * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&attn_scores_gpu, batch * num_heads * seq_len * seq_len * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&attn_out_gpu, batch * num_heads * seq_len * head_dim * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&attn_out_transposed_gpu, batch * seq_len * num_heads * head_dim * sizeof(float)));
@@ -590,25 +380,32 @@ void attn(float *x, float *cos, float *sin, float *q_proj, float *k_proj,
     // Copy input data to GPU
     CHECK_CUDA(cudaMemcpy(x_gpu, x, batch * seq_len * hidden_size * sizeof(float), cudaMemcpyHostToDevice));
    
-    // TODO: Implement attention operation
     dim3 gridDim_proj_Q((hidden_size + TILE_SIZE - 1) / TILE_SIZE,
                  (batch * seq_len + TILE_SIZE - 1) / TILE_SIZE);
-    dim3 blockDim_proj_Q(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
+    dim3 blockDim_proj_Q(TILE_SIZE, TILE_SIZE);
 
     dim3 gridDim_proj_KV((num_kv_heads*head_dim + TILE_SIZE - 1) / TILE_SIZE,
                     (batch * seq_len + TILE_SIZE - 1) / TILE_SIZE);
-    dim3 blockDim_proj_KV(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
+    dim3 blockDim_proj_KV(TILE_SIZE, TILE_SIZE);
 
     // Q, K, V projection -> todo: stream 나누기
-    matmul_kernel<<<gridDim_proj_Q, blockDim_proj_Q>>>(
+    // X: batch * seq_len * hidden_size
+    // W: num_heads * head_dim * hidden_size 
+    // X를 (batch * seq_len) * hidden_size 로 보고
+    // W를 (num_heads * head_dim) * hidden_size 로 본다
+    // 그러면 결과인 Q는 (batch * seq_len) * (num_heads * head_dim) 크기의 행렬이 된다.
+    // Q = X*Wq^T
+    // K = X*Wk^T
+    // V = X*Wv^T
+    matmul_BT_kernel<<<gridDim_proj_Q, blockDim_proj_Q>>>(
         x_gpu, q_proj_gpu, q_proj_out_gpu,
         batch * seq_len, hidden_size, hidden_size);
     
-    matmul_kernel<<<gridDim_proj_KV, blockDim_proj_KV>>>(
+    matmul_BT_kernel<<<gridDim_proj_KV, blockDim_proj_KV>>>(
         x_gpu, k_proj_gpu, k_proj_out_gpu,
         batch * seq_len, num_kv_heads*head_dim, hidden_size);
     
-    matmul_kernel<<<gridDim_proj_KV, blockDim_proj_KV>>>(
+    matmul_BT_kernel<<<gridDim_proj_KV, blockDim_proj_KV>>>(
         x_gpu, v_proj_gpu, v_proj_out_gpu,
         batch * seq_len, num_kv_heads*head_dim, hidden_size);
     
@@ -658,7 +455,8 @@ void attn(float *x, float *cos, float *sin, float *q_proj, float *k_proj,
         head_dim
     );
 
-    dim3 gridDim_KV_GQA(batch, num_kv_heads, seq_len);
+
+    dim3 gridDim_KV_GQA(batch, num_heads, seq_len);
     dim3 blockDim_KV_GQA(head_dim);
 
     gqa_repeat_kernel<<<gridDim_KV_GQA, blockDim_KV_GQA>>>(
@@ -677,7 +475,7 @@ void attn(float *x, float *cos, float *sin, float *q_proj, float *k_proj,
     int total_heads = batch * num_heads;
     dim3 gridDim_Score((seq_len + TILE_SIZE - 1) / TILE_SIZE, 
                        (seq_len + TILE_SIZE - 1) / TILE_SIZE);
-    dim3 blockDim_Score(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
+    dim3 blockDim_Score(TILE_SIZE, TILE_SIZE);
 
     for (int i = 0; i < total_heads; ++i) {
         int offset_q = i * seq_len * head_dim;
@@ -691,20 +489,27 @@ void attn(float *x, float *cos, float *sin, float *q_proj, float *k_proj,
             seq_len, seq_len, head_dim
         );
     }
-    
-    dim3 gridDim_Softmax(total_heads, seq_len);
-    dim3 blockDim_Softmax(256);
+
     float scale = 1.0f / sqrtf((float)head_dim);
 
+    // attn score는 [B*H, S, S] 형태
+    dim3 grid_scale(total_heads, seq_len, (seq_len + 255) / 256);
+    dim3 block_scale(256);
+
+    apply_scale_kernel<<<grid_scale, block_scale>>>(
+        attn_scores_gpu, seq_len, scale
+    );
+
+    dim3 gridDim_Softmax(total_heads, seq_len);
+    dim3 blockDim_Softmax(256);
     causal_softmax_kernel<<<gridDim_Softmax, blockDim_Softmax>>>(
         attn_scores_gpu,
-        seq_len,
-        scale
+        seq_len
     );
 
     dim3 gridDim_Val((head_dim + TILE_SIZE - 1) / TILE_SIZE,
                      (seq_len + TILE_SIZE - 1) / TILE_SIZE);
-    dim3 blockDim_Val(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
+    dim3 blockDim_Val(TILE_SIZE, TILE_SIZE);
 
     for (int i = 0; i < total_heads; ++i) {
         int offset_s = i * seq_len * seq_len;
@@ -731,9 +536,9 @@ void attn(float *x, float *cos, float *sin, float *q_proj, float *k_proj,
     
     dim3 gridDim_OProj((hidden_size + TILE_SIZE - 1) / TILE_SIZE,
                        (batch * seq_len + TILE_SIZE - 1) / TILE_SIZE);
-    dim3 blockDim_OProj(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
+    dim3 blockDim_OProj(TILE_SIZE, TILE_SIZE);
 
-    matmul_kernel<<<gridDim_OProj, blockDim_OProj>>>( 
+    matmul_BT_kernel<<<gridDim_OProj, blockDim_OProj>>>( 
         attn_out_transposed_gpu,
         o_proj_gpu,
         output_gpu,

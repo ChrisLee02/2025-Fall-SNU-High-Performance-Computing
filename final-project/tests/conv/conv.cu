@@ -6,8 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BLOCK_SIZE 16
-
 #define CHECK_CUDA(call)                                              \
   do {                                                                \
     cudaError_t status_ = call;                                       \
@@ -20,27 +18,46 @@
 
 static float *x_gpu, *conv_weight_gpu, *in_proj_weight_gpu, *out_proj_weight_gpu, *output_gpu;
 
-__global__ void matmul_kernel(const float* A, const float* B, float* C,
-                              int M, int N, int K) {
-    __shared__ float As[BLOCK_SIZE][BLOCK_SIZE];
-    __shared__ float Bs[BLOCK_SIZE][BLOCK_SIZE];
 
-    int row = blockIdx.y * BLOCK_SIZE + threadIdx.y;
-    int col = blockIdx.x * BLOCK_SIZE + threadIdx.x;
+#define TILE_SIZE 16
 
-    float val = 0.0f;
-    for (int t = 0; t < (K + BLOCK_SIZE - 1) / BLOCK_SIZE; ++t) {
-        int k = t * BLOCK_SIZE + threadIdx.x;
-        int i = t * BLOCK_SIZE + threadIdx.y;
-        As[threadIdx.y][threadIdx.x] = (row < M && k < K) ? A[row * K + k] : 0.0f;
-        Bs[threadIdx.y][threadIdx.x] = (col < N && i < K) ? B[col * K + i] : 0.0f;
+__global__ void matmul_BT_kernel(const float* A,
+                                 const float* B,
+                                 float* C,
+                                 int M, int N, int K)
+{
+    __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
+    __shared__ float B_Tile[TILE_SIZE][TILE_SIZE];
+
+    int row = blockIdx.y * TILE_SIZE + threadIdx.y;
+    int col = blockIdx.x * TILE_SIZE + threadIdx.x;
+
+    float sum = 0.0f;
+
+    for (int t = 0; t < (K + TILE_SIZE - 1) / TILE_SIZE; t++) {
+        int A_col = t * TILE_SIZE + threadIdx.x;
+        int B_col = t * TILE_SIZE + threadIdx.y;
+
+        if (row < M && A_col < K)
+            A_Tile[threadIdx.y][threadIdx.x] = A[row * K + A_col];
+        else
+            A_Tile[threadIdx.y][threadIdx.x] = 0.0f;
+
+        if (col < N && B_col < K)
+            B_Tile[threadIdx.y][threadIdx.x] = B[col * K + B_col];
+        else
+            B_Tile[threadIdx.y][threadIdx.x] = 0.0f;
+
         __syncthreads();
-        for (int kk = 0; kk < BLOCK_SIZE; ++kk) {
-            val += As[threadIdx.y][kk] * Bs[kk][threadIdx.x];
-        }
+
+        for (int k = 0; k < TILE_SIZE; k++)
+            sum += A_Tile[threadIdx.y][k] * B_Tile[k][threadIdx.x];
+
         __syncthreads();
     }
-    if (row < M && col < N) C[row * N + col] = val;
+
+    if (row < M && col < N)
+        C[row * N + col] = sum;
 }
 
 __global__ void transpose_bsh_to_bchs(const float* __restrict__ in,
@@ -54,12 +71,6 @@ __global__ void transpose_bsh_to_bchs(const float* __restrict__ in,
     int s = rem / hidden3;
     int c = rem % hidden3;
     out[b * hidden3 * seq_len + c * seq_len + s] = in[idx];
-}
-
-__global__ void split_gate_kernel(const float* __restrict__ BCx,
-                                  float* __restrict__ C_out,
-                                  float* __restrict__ Bx_out,
-                                  int hidden_size, int seq_len) {
 }
 
 __global__ void split_gate_kernel_flat(const float* __restrict__ BCx,
@@ -154,10 +165,10 @@ void conv(float *x, float *conv_weight, float *in_proj_weight, float *out_proj_w
     CHECK_CUDA(cudaMalloc(&y_pre_transposed_gpu, batch * seq_len * hidden_size * sizeof(float)));
 
     // in_proj: (B*S, H) x (H, 3H) -> (B*S, 3H)
-    dim3 block(BLOCK_SIZE, BLOCK_SIZE);
-    dim3 grid((3 * hidden_size + BLOCK_SIZE - 1) / BLOCK_SIZE,
-              (batch * seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE);
-    matmul_kernel<<<grid, block>>>(
+    dim3 block(TILE_SIZE, TILE_SIZE);
+    dim3 grid((3 * hidden_size + TILE_SIZE - 1) / TILE_SIZE,
+              (batch * seq_len + TILE_SIZE - 1) / TILE_SIZE);
+    matmul_BT_kernel<<<grid, block>>>(
         x_gpu,
         in_proj_weight_gpu,
         in_proj_out_gpu,
@@ -189,9 +200,9 @@ void conv(float *x, float *conv_weight, float *in_proj_weight, float *out_proj_w
         y_pre_gpu, y_pre_transposed_gpu, batch, seq_len, hidden_size);
 
     // out_proj: (B*S, H) x (H, H) -> (B*S, H)
-    dim3 grid_out((hidden_size + BLOCK_SIZE - 1) / BLOCK_SIZE,
-                  (batch * seq_len + BLOCK_SIZE - 1) / BLOCK_SIZE);
-    matmul_kernel<<<grid_out, block>>>(
+    dim3 grid_out((hidden_size + TILE_SIZE - 1) / TILE_SIZE,
+                  (batch * seq_len + TILE_SIZE - 1) / TILE_SIZE);
+    matmul_BT_kernel<<<grid_out, block>>>(
         y_pre_transposed_gpu,
         out_proj_weight_gpu,
         output_gpu,
