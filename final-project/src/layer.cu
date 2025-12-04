@@ -8,9 +8,13 @@
 #include <cuda_runtime.h>
 
 namespace {
+constexpr int BLOCK = 1024;
 
-constexpr int BLOCK = 256;
-constexpr int TILE = 16;
+constexpr int TILE_SIZE = 64;
+constexpr int MICRO_TILE_M = 8;
+constexpr int MICRO_TILE_N = 4;
+constexpr int THREADS_PER_BLOCK_Y = (TILE_SIZE / MICRO_TILE_M);
+constexpr int THREADS_PER_BLOCK_X = (TILE_SIZE / MICRO_TILE_N);
 
 __global__ void add_kernel(const float* a, const float* b, float* c, size_t n) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -45,63 +49,246 @@ __global__ void silu_kernel(const float* x, float* y, size_t n) {
     }
 }
 
-__global__ void matmul_kernel(const float* A, const float* B, float* C,
-                              int M, int N, int K) {
-    __shared__ float As[TILE][TILE];
-    __shared__ float Bs[TILE][TILE];
+__global__ void sgemm_kernel(const float* A, const float* B, float* C, int M,
+                              int N, int K) {
+    __shared__ float As[TILE_SIZE][TILE_SIZE];
+    __shared__ float Bs[TILE_SIZE][TILE_SIZE];
 
-    int row = blockIdx.y * TILE + threadIdx.y;
-    int col = blockIdx.x * TILE + threadIdx.x;
-    float sum = 0.0f;
+    const int blockRow = blockIdx.y;
+    const int blockCol = blockIdx.x;
 
-    for (int t = 0; t < (K + TILE - 1) / TILE; ++t) {
-        int a_col = t * TILE + threadIdx.x;
-        int b_row = t * TILE + threadIdx.y;
+    const int threadTileRow = threadIdx.y * MICRO_TILE_M;  
+    const int threadTileCol = threadIdx.x * MICRO_TILE_N;
 
-        As[threadIdx.y][threadIdx.x] = (row < M && a_col < K) ? A[row * K + a_col] : 0.0f;
-        Bs[threadIdx.y][threadIdx.x] = (b_row < K && col < N) ? B[b_row * N + col] : 0.0f;
+    const int globalRowBase = blockRow * TILE_SIZE + threadTileRow;
+    const int globalColBase = blockCol * TILE_SIZE + threadTileCol;
+
+    float accum[MICRO_TILE_M][MICRO_TILE_N];
+
+#pragma unroll
+    for (int i = 0; i < MICRO_TILE_M; ++i)
+#pragma unroll
+        for (int j = 0; j < MICRO_TILE_N; ++j)
+            accum[i][j] = 0.0f;
+
+    const int numKTiles = (K + TILE_SIZE - 1) / TILE_SIZE;
+
+    for (int tileK = 0; tileK < numKTiles; ++tileK) {
+
+        const int kBase = tileK * TILE_SIZE;
+
+        for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+            const int globalRow = globalRowBase + mi;
+            const int tileRow   = threadTileRow + mi;
+
+            for (int vecCol = threadIdx.x * 4; vecCol < TILE_SIZE; vecCol += 4 * THREADS_PER_BLOCK_X) {
+                const int globalCol = kBase + vecCol;
+
+                if (globalRow < M && globalCol + 3 < K) {
+                    const float4* src = reinterpret_cast<const float4*>(
+                        &A[globalRow * K + globalCol]);
+                    float4* dst = reinterpret_cast<float4*>(
+                        &As[tileRow][vecCol]);
+                    *dst = *src;
+                } else {
+#pragma unroll
+                    for (int lane = 0; lane < 4; ++lane) {
+                        int gCol = globalCol + lane;
+                        int tCol = vecCol + lane;
+                        As[tileRow][tCol] =
+                            (globalRow < M && gCol < K) 
+                                ? A[globalRow * K + gCol]
+                                : 0.0f;
+                    }
+                }
+            }
+        }
+
+        for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+            int tileRow = threadTileRow + mi;
+            int globalRow = kBase + tileRow;
+
+            for (int vecCol = threadIdx.x * 4; vecCol < TILE_SIZE; vecCol += 4 * THREADS_PER_BLOCK_X) {
+                const int globalCol = blockCol * TILE_SIZE + vecCol;
+
+                if (globalRow < K && globalCol + 3 < N) {
+                    const float4* src = reinterpret_cast<const float4*>(
+                        &B[globalRow * N + globalCol]);
+                    float4* dst = reinterpret_cast<float4*>(
+                        &Bs[tileRow][vecCol]);
+                    *dst = *src;
+                } else {
+#pragma unroll
+                    for (int lane = 0; lane < 4; ++lane) {
+                        int gCol = globalCol + lane;
+                        int tCol = vecCol + lane;
+                        Bs[tileRow][tCol] =
+                            (globalRow < K && gCol < N)
+                                ? B[globalRow * N + gCol]
+                                : 0.0f;
+                    }
+                }
+            }
+        }
+
         __syncthreads();
 
-        #pragma unroll
-        for (int k = 0; k < TILE; ++k) {
-            sum += As[threadIdx.y][k] * Bs[k][threadIdx.x];
+#pragma unroll
+        for (int kInner = 0; kInner < TILE_SIZE; ++kInner) {
+
+            float bFragment[MICRO_TILE_N];
+#pragma unroll
+            for (int nj = 0; nj < MICRO_TILE_N; ++nj) {
+                bFragment[nj] = Bs[kInner][threadTileCol + nj];
+            }
+
+#pragma unroll
+            for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+                float aVal = As[threadTileRow + mi][kInner];
+#pragma unroll
+                for (int nj = 0; nj < MICRO_TILE_N; ++nj) {
+                    accum[mi][nj] += aVal * bFragment[nj];
+                }
+            }
         }
+
         __syncthreads();
     }
 
-    if (row < M && col < N) {
-        C[row * N + col] = sum;
+#pragma unroll
+    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+        int gRow = globalRowBase + mi;
+        if (gRow >= M) continue;
+
+#pragma unroll
+        for (int nj = 0; nj < MICRO_TILE_N; ++nj) {
+            int gCol = globalColBase + nj;
+            if (gCol < N) {
+                C[gRow * N + gCol] = accum[mi][nj];
+            }
+        }
     }
 }
 
-__global__ void matmul_transposed_kernel(const float* A, const float* B, float* C,
-                                         int M, int N, int K) {
-    __shared__ float As[TILE][TILE];
-    __shared__ float Bs[TILE][TILE];
+__global__ void sgemm_BT_kernel(const float* A, const float* B, float* C, int M, int N, int K) {
+  __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
+  __shared__ float B_Tile[TILE_SIZE][TILE_SIZE]; 
 
-    int row = blockIdx.y * TILE + threadIdx.y;
-    int col = blockIdx.x * TILE + threadIdx.x;
-    float sum = 0.0f;
+  const int block_global_row_base = blockIdx.y * TILE_SIZE; 
+  const int block_global_col_base = blockIdx.x * TILE_SIZE;
+  
+  const int thread_tile_row_base = threadIdx.y * MICRO_TILE_M;
+  const int thread_tile_col_base = threadIdx.x * MICRO_TILE_N;
+  
+  const int thread_global_row_base = block_global_row_base + thread_tile_row_base;
+  const int thread_global_col_base = block_global_col_base + thread_tile_col_base;
 
-    for (int t = 0; t < (K + TILE - 1) / TILE; ++t) {
-        int a_col = t * TILE + threadIdx.x;
-        int b_row = t * TILE + threadIdx.y;
+  float accum[MICRO_TILE_M][MICRO_TILE_N];
 
-        As[threadIdx.y][threadIdx.x] = (row < M && a_col < K) ? A[row * K + a_col] : 0.0f;
-        // B is (N, K), but we multiply with its transpose
-        Bs[threadIdx.y][threadIdx.x] = (b_row < K && col < N) ? B[col * K + b_row] : 0.0f;
-        __syncthreads();
+#pragma unroll
+  for (int mtile_row = 0; mtile_row < MICRO_TILE_M; ++mtile_row) {
+#pragma unroll
+    for (int mtile_col = 0; mtile_col < MICRO_TILE_N; ++mtile_col) {
+      accum[mtile_row][mtile_col] = 0.0f;
+    }
+  }
 
-        #pragma unroll
-        for (int k = 0; k < TILE; ++k) {
-            sum += As[threadIdx.y][k] * Bs[k][threadIdx.x];
+  const int K_tiled_num = (K + TILE_SIZE - 1) / TILE_SIZE;
+
+  for (int K_tile_idx = 0; K_tile_idx < K_tiled_num; ++K_tile_idx) {
+    const int k_tile_base = K_tile_idx * TILE_SIZE;
+
+    for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
+      for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
+        int global_row = thread_global_row_base + mtile_row_offset;
+        int tile_row = thread_tile_row_base + mtile_row_offset;
+        int global_vec_col = k_tile_base + tile_vec_col;
+
+        if (global_row < M && global_vec_col + 3 < K) {
+          const float4* srcA = reinterpret_cast<const float4*>(&A[global_row * K + global_vec_col]);
+          float4* dstA = reinterpret_cast<float4*>(&A_Tile[tile_row][tile_vec_col]);
+          *dstA = *srcA;
+        } else {
+#pragma unroll
+          for (int lane = 0; lane < 4; ++lane) {
+            int global_col = global_vec_col + lane;
+            int tile_col = tile_vec_col + lane;
+            A_Tile[tile_row][tile_col] = (global_row < M && global_col < K)
+                                             ? A[global_row * K + global_col]
+                                             : 0.0f;
+          }
         }
-        __syncthreads();
+      }
     }
 
-    if (row < M && col < N) {
-        C[row * N + col] = sum;
+    for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
+      for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
+        
+        int tile_n_idx = thread_tile_row_base + mtile_row_offset; 
+        int tile_k_idx = tile_vec_col;
+
+        int global_n_idx = block_global_col_base + tile_n_idx; // Global N index
+        int global_k_idx = k_tile_base + tile_k_idx;           // Global K index
+
+        float4 val = {0.0f, 0.0f, 0.0f, 0.0f};
+
+        if (global_n_idx < N && global_k_idx + 3 < K) {
+           val = *reinterpret_cast<const float4*>(&B[global_n_idx * K + global_k_idx]);
+        } else {
+#pragma unroll
+           for(int i=0; i<4; ++i) {
+               int cur_k = global_k_idx + i;
+               if(global_n_idx < N && cur_k < K) {
+                   // float4 흉내내서 수동 로딩
+                   ((float*)&val)[i] = B[global_n_idx * K + cur_k];
+               }
+           }
+        }
+
+        B_Tile[tile_k_idx + 0][tile_n_idx] = val.x;
+        B_Tile[tile_k_idx + 1][tile_n_idx] = val.y;
+        B_Tile[tile_k_idx + 2][tile_n_idx] = val.z;
+        B_Tile[tile_k_idx + 3][tile_n_idx] = val.w;
+      }
     }
+
+    __syncthreads();
+
+#pragma unroll
+    for (int k = 0; k < TILE_SIZE; ++k) {
+      float bFrag[MICRO_TILE_N];
+      
+#pragma unroll
+      for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+        // B_Tile[k][col] 접근. 전치해뒀으므로 Bank Conflict 없음.
+        bFrag[ni] = B_Tile[k][thread_tile_col_base + ni];
+      }
+
+#pragma unroll
+      for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+        float aVal = A_Tile[thread_tile_row_base + mi][k];
+#pragma unroll
+        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+          accum[mi][ni] += aVal * bFrag[ni];
+        }
+      }
+    }
+
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+    int globalRow = thread_global_row_base + mi;
+    if (globalRow >= M) continue;
+#pragma unroll
+    for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+      int globalCol = thread_global_col_base + ni;
+      if (globalCol < N) {
+        C[globalRow * N + globalCol] = accum[mi][ni];
+      }
+    }
+  }
 }
 
 __global__ void softmax_kernel(const float* x, float* y, int inner_size) {
@@ -165,9 +352,9 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float* y,
         }
         __syncthreads();
     }
-    float rms = rsqrtf(reduce[0] / hidden_size + eps);
+    float rms = sqrtf(reduce[0] / hidden_size + eps);
     for (size_t i = threadIdx.x; i < hidden_size; i += blockDim.x) {
-        y[row * hidden_size + i] = row_ptr[i] * rms * weight[i];
+        y[row * hidden_size + i] = (row_ptr[i] / rms) * weight[i];
     }
 }
 
@@ -284,176 +471,6 @@ __global__ void transpose4d_12_kernel(const float* src, float* dst,
     dst[out_idx] = src[idx];
 }
 
-__global__ void add_bias_kernel(float* data, const float* bias, size_t rows, size_t cols) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = rows * cols;
-    if (idx >= total) return;
-    size_t col = idx % cols;
-    data[idx] += bias[col];
-}
-
-// MoE helpers (adapted from tests)
-__device__ inline float sigmoidf_device(float x) {
-    return 1.0f / (1.0f + expf(-x));
-}
-
-__global__ void route_topk_kernel(const float* router_logits,
-                                  const float* expert_bias,
-                                  int* topk_idx,
-                                  float* topk_weight,
-                                  int num_tokens,
-                                  int num_experts,
-                                  int num_experts_per_tok,
-                                  bool use_bias,
-                                  bool norm_topk,
-                                  float scaling) {
-    int t = blockIdx.x;
-    if (t >= num_tokens || threadIdx.x > 0) return;
-    float weights[64];
-    float scores[64];
-    for (int e = 0; e < num_experts; ++e) {
-        float logit = router_logits[t * num_experts + e];
-        float w = sigmoidf_device(logit);
-        weights[e] = w;
-        scores[e] = use_bias ? (w + (expert_bias ? expert_bias[e] : 0.0f)) : w;
-    }
-    float selected[8];
-    for (int k = 0; k < num_experts_per_tok; ++k) {
-        int best = -1;
-        float best_score = -1e20f;
-        for (int e = 0; e < num_experts; ++e) {
-            if (scores[e] > best_score) {
-                best_score = scores[e];
-                best = e;
-            }
-        }
-        topk_idx[t * num_experts_per_tok + k] = best;
-        selected[k] = weights[best];
-        scores[best] = -1e20f;
-    }
-    if (norm_topk) {
-        float sum = 0.0f;
-        for (int k = 0; k < num_experts_per_tok; ++k) sum += selected[k];
-        if (sum > 1e-6f) {
-            for (int k = 0; k < num_experts_per_tok; ++k) selected[k] /= sum;
-        }
-    }
-    for (int k = 0; k < num_experts_per_tok; ++k) {
-        topk_weight[t * num_experts_per_tok + k] = selected[k] * scaling;
-    }
-}
-
-__global__ void compute_w1_w3_kernel(const float* x,
-                                     float** w1_ptrs,
-                                     float** w3_ptrs,
-                                     const int* topk_idx,
-                                     float* w1_out,
-                                     float* w3_out,
-                                     int hidden_size,
-                                     int expert_hidden_size,
-                                     int num_experts_per_tok) {
-    int tok_k = blockIdx.x;
-    int token = tok_k / num_experts_per_tok;
-    int k = tok_k % num_experts_per_tok;
-    int expert = topk_idx[token * num_experts_per_tok + k];
-    const float* x_ptr = x + token * hidden_size;
-
-    for (int d = threadIdx.x; d < expert_hidden_size; d += blockDim.x) {
-        const float* w1 = w1_ptrs[expert] + d * hidden_size;
-        const float* w3 = w3_ptrs[expert] + d * hidden_size;
-        float s1 = 0.0f, s3 = 0.0f;
-        for (int h = 0; h < hidden_size; ++h) {
-            float xv = x_ptr[h];
-            s1 += w1[h] * xv;
-            s3 += w3[h] * xv;
-        }
-        int base = tok_k * expert_hidden_size + d;
-        w1_out[base] = s1;
-        w3_out[base] = s3;
-    }
-}
-
-__global__ void gate_kernel(const float* w1_out,
-                            const float* w3_out,
-                            float* gate_out,
-                            int total) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    float v1 = w1_out[idx];
-    float v3 = w3_out[idx];
-    gate_out[idx] = (v1 / (1.0f + expf(-v1))) * v3;
-}
-
-__global__ void finalize_output_kernel(const float* x,
-                                       float** w2_ptrs,
-                                       const int* topk_idx,
-                                       const float* topk_weight,
-                                       const float* gate_out,
-                                       float* output,
-                                       int hidden_size,
-                                       int expert_hidden_size,
-                                       int num_experts_per_tok) {
-    int token = blockIdx.x;
-    for (int h = threadIdx.x; h < hidden_size; h += blockDim.x) {
-        float acc = 0.0f;
-        for (int k = 0; k < num_experts_per_tok; ++k) {
-            int expert = topk_idx[token * num_experts_per_tok + k];
-            float weight = topk_weight[token * num_experts_per_tok + k];
-            const float* w2 = w2_ptrs[expert] + h * expert_hidden_size;
-            const float* gate = gate_out + (token * num_experts_per_tok + k) * expert_hidden_size;
-            float sum = 0.0f;
-            for (int d = 0; d < expert_hidden_size; ++d) {
-                sum += w2[d] * gate[d];
-            }
-            acc += weight * sum;
-        }
-        output[token * hidden_size + h] = acc;
-    }
-}
-
-__global__ void attention_scores_kernel(const float* q,
-                                        const float* k,
-                                        float* scores,
-                                        size_t batch, size_t heads,
-                                        size_t seq, size_t head_dim,
-                                        float scale) {
-    int j = blockIdx.x * blockDim.x + threadIdx.x;
-    int i = blockIdx.y * blockDim.y + threadIdx.y;
-    int bh = blockIdx.z;
-    if (i >= seq || j >= seq) return;
-    size_t b = bh / heads;
-    size_t h = bh % heads;
-    const float* q_ptr = q + ((b * heads + h) * seq + i) * head_dim;
-    const float* k_ptr = k + ((b * heads + h) * seq + j) * head_dim;
-    float sum = 0.0f;
-    for (size_t d = 0; d < head_dim; ++d) {
-        sum += q_ptr[d] * k_ptr[d];
-    }
-    scores[((bh * seq) + i) * seq + j] = (j > i) ? -INFINITY : sum * scale;
-}
-
-__global__ void attn_weighted_value_kernel(const float* attn,
-                                           const float* v,
-                                           float* out,
-                                           size_t batch, size_t heads,
-                                           size_t seq, size_t head_dim) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = batch * heads * seq * head_dim;
-    if (idx >= total) return;
-    size_t d = idx % head_dim;
-    size_t tmp = idx / head_dim;
-    size_t s = tmp % seq;
-    tmp /= seq;
-    size_t h = tmp % heads;
-    size_t b = tmp / heads;
-    float acc = 0.0f;
-    const float* attn_row = attn + ((b * heads + h) * seq + s) * seq;
-    for (size_t j = 0; j < seq; ++j) {
-        acc += attn_row[j] * v[((b * heads + h) * seq + j) * head_dim + d];
-    }
-    out[idx] = acc;
-}
-
 } // namespace
 
 // ============================================================================
@@ -469,9 +486,9 @@ void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
     size_t k = a.size(1);
     size_t n = b.size(1);
     
-    dim3 block(TILE, TILE);
-    dim3 grid((n + TILE - 1) / TILE, (m + TILE - 1) / TILE);
-    matmul_kernel<<<grid, block>>>(a.data(), b.data(), c.data(),
+    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
+    dim3 gridDim((n + TILE_SIZE - 1) / TILE_SIZE, (m + TILE_SIZE - 1) / TILE_SIZE);
+    sgemm_kernel<<<gridDim, blockDim>>>(a.data(), b.data(), c.data(),
                                    static_cast<int>(m), static_cast<int>(n), static_cast<int>(k));
     CHECK_CUDA(cudaGetLastError());
 }
@@ -482,9 +499,9 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
     size_t k = a.size(1);
     size_t n = b.size(0);
     
-    dim3 block(TILE, TILE);
-    dim3 grid((n + TILE - 1) / TILE, (m + TILE - 1) / TILE);
-    matmul_transposed_kernel<<<grid, block>>>(a.data(), b.data(), c.data(),
+    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
+    dim3 gridDim((n + TILE_SIZE - 1) / TILE_SIZE, (m + TILE_SIZE - 1) / TILE_SIZE);
+    sgemm_BT_kernel<<<gridDim, blockDim>>>(a.data(), b.data(), c.data(),
                                               static_cast<int>(m), static_cast<int>(n), static_cast<int>(k));
     CHECK_CUDA(cudaGetLastError());
 }

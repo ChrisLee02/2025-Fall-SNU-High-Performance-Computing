@@ -651,6 +651,7 @@ void LFM2Model::forward(const std::vector<int>& input_ids, Tensor& logits) {
     int* ids_dev = nullptr;
     CHECK_CUDA(cudaMallocManaged(&ids_dev, seq_len * sizeof(int)));
     std::memcpy(ids_dev, input_ids.data(), seq_len * sizeof(int));
+    CHECK_CUDA(cudaDeviceSynchronize());
     int total_embed = static_cast<int>(seq_len * HIDDEN_SIZE);
     embedding_lookup_kernel<<<(total_embed + BLOCK - 1) / BLOCK, BLOCK>>>(
         ids_dev, embed_tokens_.data(), hidden_states.data(),
@@ -686,4 +687,5 @@ void LFM2Model::forward(const std::vector<int>& input_ids, Tensor& logits) {
     Tensor last_hidden_flat = last_hidden.view({batch, HIDDEN_SIZE});
     logits = Tensor({batch, VOCAB_SIZE});
     tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, logits);
+    CHECK_CUDA(cudaDeviceSynchronize());
 }
