@@ -360,34 +360,30 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float* y,
 
 __global__ void rope_kernel(float* q, const float* cos, const float* sin,
                             size_t batch, size_t heads, size_t seq, size_t head_dim) {
-    size_t half_dim = head_dim / 2;
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = batch * heads * seq * half_dim;
-    if (idx >= total) return;
+    size_t half_dim = head_dim >> 1;
+    size_t s = blockIdx.x;      // sequence dimension
+    size_t h = blockIdx.y;      // head dimension
+    size_t b = blockIdx.z;      // batch dimension
 
-    size_t d = idx % half_dim;
-    size_t tmp = idx / half_dim;
-    size_t s = tmp % seq;
-    tmp /= seq;
-    size_t h = tmp % heads;
-    size_t b = tmp / heads;
-
-    size_t base = ((b * heads + h) * seq + s) * head_dim;
-    float q1 = q[base + d];
-    float q2 = q[base + d + half_dim];
-    q[base + d] = q1 * cos[s * head_dim + d] - q2 * sin[s * head_dim + d];
-    q[base + d + half_dim] = q2 * cos[s * head_dim + d + half_dim] + q1 * sin[s * head_dim + d + half_dim];
+    for (size_t d = threadIdx.x; d < half_dim; d += blockDim.x) {
+        size_t base = ((b * heads + h) * seq + s) * head_dim;
+        float q1 = q[base + d];
+        float q2 = q[base + d + half_dim];
+        q[base + d] = q1 * cos[s * head_dim + d] - q2 * sin[s * head_dim + d];
+        q[base + d + half_dim] =
+            q2 * cos[s * head_dim + d + half_dim] + q1 * sin[s * head_dim + d + half_dim];
+    }
 }
 
 __global__ void rope_table_kernel(size_t head_dim, size_t max_seq_len, float theta,
                                   float* cos, float* sin, const float* inv_freq) {
-    size_t half_dim = head_dim / 2;
+    size_t half_dim = head_dim >> 1;
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = max_seq_len * half_dim;
-    if (idx >= total) return;
-    size_t d = idx % half_dim;
     size_t pos = idx / half_dim;
-    float angle = pos * inv_freq[d];
+    size_t d = idx - pos * half_dim;
+    if (pos >= max_seq_len || d >= half_dim) return;
+
+    float angle = static_cast<float>(pos) * inv_freq[d];
     float c = cosf(angle);
     float s = sinf(angle);
     size_t base = pos * head_dim;
@@ -399,33 +395,30 @@ __global__ void rope_table_kernel(size_t head_dim, size_t max_seq_len, float the
 
 __global__ void repeat_kv_kernel(const float* x, float* y, size_t batch, size_t heads,
                                  size_t n_rep, size_t seq, size_t head_dim) {
-    size_t total = batch * heads * n_rep * seq * head_dim;
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    size_t d = idx % head_dim;
-    size_t tmp = idx / head_dim;
-    size_t s = tmp % seq;
-    tmp /= seq;
-    size_t rep = tmp % n_rep;
-    tmp /= n_rep;
-    size_t h = tmp % heads;
-    size_t b = tmp / heads;
+    size_t b = blockIdx.z;
+    size_t h = blockIdx.y;
+    size_t s = blockIdx.x;
+    size_t rep = threadIdx.y;
+    if (rep >= n_rep) return;
+
     size_t out_h = h * n_rep + rep;
-    size_t in_idx = ((b * heads + h) * seq + s) * head_dim + d;
-    size_t out_idx = ((b * heads * n_rep + out_h) * seq + s) * head_dim + d;
-    y[out_idx] = x[in_idx];
+    size_t base_in = ((b * heads + h) * seq + s) * head_dim;
+    size_t base_out = ((b * heads * n_rep + out_h) * seq + s) * head_dim;
+
+    for (size_t d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        y[base_out + d] = x[base_in + d];
+    }
 }
 
 __global__ void conv1d_kernel(const float* x, const float* weight, const float* bias,
                               float* y, size_t batch, size_t channels,
                               size_t seq_len, size_t kernel_size) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = batch * channels * seq_len;
-    if (idx >= total) return;
-    size_t s = idx % seq_len;
-    size_t tmp = idx / seq_len;
-    size_t c = tmp % channels;
-    size_t b = tmp / channels;
+    size_t s = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t c = blockIdx.y;
+    size_t b = blockIdx.z;
+    if (s >= seq_len || c >= channels || b >= batch) return;
+
+    size_t idx = (b * channels + c) * seq_len + s;
     float sum = 0.0f;
     for (size_t k = 0; k < kernel_size; ++k) {
         int input_pos = static_cast<int>(s) - (static_cast<int>(kernel_size) - 1) + static_cast<int>(k);
@@ -440,35 +433,27 @@ __global__ void conv1d_kernel(const float* x, const float* weight, const float* 
 
 __global__ void transpose3d_kernel(const float* src, float* dst,
                                    size_t dim0, size_t dim1, size_t dim2) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = dim0 * dim1 * dim2;
-    if (idx >= total) return;
-    size_t i = idx / (dim1 * dim2);
-    size_t rem = idx % (dim1 * dim2);
-    size_t j = rem / dim2;
-    size_t k = rem % dim2;
-    dst[(i * dim2 + k) * dim1 + j] = src[idx];
+    size_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t j = blockIdx.y;
+    size_t i = blockIdx.z;
+    if (k >= dim2 || j >= dim1 || i >= dim0) return;
+
+    size_t src_idx = (i * dim1 + j) * dim2 + k;
+    size_t dst_idx = (i * dim2 + k) * dim1 + j;
+    dst[dst_idx] = src[src_idx];
 }
 
 __global__ void transpose4d_12_kernel(const float* src, float* dst,
                                       size_t b, size_t s, size_t h, size_t d) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total = b * s * h * d;
-    if (idx >= total) return;
-    size_t dim3 = d;
-    size_t dim2 = h;
-    size_t dim1 = s;
+    size_t s_idx = blockIdx.x;
+    size_t h_idx = blockIdx.y;
+    size_t b_idx = blockIdx.z;
 
-    size_t tmp = idx;
-    size_t d_idx = tmp % dim3;
-    tmp /= dim3;
-    size_t h_idx = tmp % dim2;
-    tmp /= dim2;
-    size_t s_idx = tmp % dim1;
-    size_t b_idx = tmp / dim1;
-
-    size_t out_idx = ((b_idx * dim2 + h_idx) * dim1 + s_idx) * dim3 + d_idx;
-    dst[out_idx] = src[idx];
+    for (size_t d_idx = threadIdx.x; d_idx < d; d_idx += blockDim.x) {
+        size_t src_idx = ((b_idx * s + s_idx) * h + h_idx) * d + d_idx;
+        size_t dst_idx = ((b_idx * h + h_idx) * s + s_idx) * d + d_idx;
+        dst[dst_idx] = src[src_idx];
+    }
 }
 
 } // namespace
@@ -591,10 +576,12 @@ void compute_rope_embeddings(size_t head_dim, size_t max_seq_len, float theta,
     float* inv_freq_dev = nullptr;
     CHECK_CUDA(cudaMallocManaged(&inv_freq_dev, inv_freq_host.size() * sizeof(float)));
     std::memcpy(inv_freq_dev, inv_freq_host.data(), inv_freq_host.size() * sizeof(float));
-    int threads = 256;
-    int blocks = (max_seq_len * (head_dim / 2) + threads - 1) / threads;
-    rope_table_kernel<<<blocks, threads>>>(head_dim, max_seq_len, theta,
-                                           cos.data(), sin.data(), inv_freq_dev);
+    size_t half_dim = head_dim / 2;
+    int threads = static_cast<int>(std::min<size_t>(256, half_dim));
+    size_t total = half_dim * max_seq_len;
+    dim3 grid((total + threads - 1) / threads);
+    rope_table_kernel<<<grid, threads>>>(head_dim, max_seq_len, theta,
+                                         cos.data(), sin.data(), inv_freq_dev);
     CHECK_CUDA(cudaGetLastError());
     CHECK_CUDA(cudaFree(inv_freq_dev));
 }
@@ -612,15 +599,14 @@ void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor&
     size_t num_kv_heads = k.size(1);
     size_t seq_len = q.size(2);
     size_t head_dim = q.size(3);
-    size_t total_q = batch * num_q_heads * seq_len * head_dim / 2;
-    size_t total_k = batch * num_kv_heads * seq_len * head_dim / 2;
-    int threads = 256;
-    int blocks_q = (total_q + threads - 1) / threads;
-    int blocks_k = (total_k + threads - 1) / threads;
-    rope_kernel<<<blocks_q, threads>>>(q.data(), cos.data(), sin.data(),
-                                       batch, num_q_heads, seq_len, head_dim);
-    rope_kernel<<<blocks_k, threads>>>(k.data(), cos.data(), sin.data(),
-                                       batch, num_kv_heads, seq_len, head_dim);
+    size_t half_dim = head_dim / 2;
+    int threads = static_cast<int>(std::min<size_t>(256, half_dim));
+    dim3 grid_q(seq_len, num_q_heads, batch);
+    dim3 grid_k(seq_len, num_kv_heads, batch);
+    rope_kernel<<<grid_q, threads>>>(q.data(), cos.data(), sin.data(),
+                                     batch, num_q_heads, seq_len, head_dim);
+    rope_kernel<<<grid_k, threads>>>(k.data(), cos.data(), sin.data(),
+                                     batch, num_kv_heads, seq_len, head_dim);
     CHECK_CUDA(cudaGetLastError());
 }
 
@@ -638,11 +624,16 @@ void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y) {
     size_t num_kv_heads = x.size(1);
     size_t seq_len = x.size(2);
     size_t head_dim = x.size(3);
-    size_t total = batch * num_kv_heads * n_rep * seq_len * head_dim;
-    int threads = 256;
-    int blocks = (total + threads - 1) / threads;
-    repeat_kv_kernel<<<blocks, threads>>>(x.data(), y.data(), batch, num_kv_heads,
-                                          n_rep, seq_len, head_dim);
+    int threads_y = static_cast<int>(n_rep);
+    int threads_x = static_cast<int>(std::min<size_t>(128, head_dim));
+    if (threads_x * threads_y > 1024) {
+        threads_x = 1024 / threads_y;
+        threads_x = std::max(threads_x, 1);
+    }
+    dim3 threads(threads_x, threads_y);
+    dim3 grid(seq_len, num_kv_heads, batch);
+    repeat_kv_kernel<<<grid, threads>>>(x.data(), y.data(), batch, num_kv_heads,
+                                        n_rep, seq_len, head_dim);
     CHECK_CUDA(cudaGetLastError());
 }
 
@@ -661,9 +652,8 @@ void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias, Te
     if (y.size() == 0) {
         y = Tensor({batch, channels, seq_len});
     }
-    size_t total = batch * channels * seq_len;
     int threads = 256;
-    int blocks = (total + threads - 1) / threads;
+    dim3 blocks((seq_len + threads - 1) / threads, channels, batch);
     const float* bias_ptr = (bias && bias->size() > 0) ? bias->data() : nullptr;
     conv1d_kernel<<<blocks, threads>>>(x.data(), weight.data(), bias_ptr, y.data(),
                                        batch, channels, seq_len, kernel_size);
@@ -674,9 +664,9 @@ void transpose_bsh_to_bhs(const Tensor& src, Tensor& dst) {
     size_t b = src.size(0);
     size_t s = src.size(1);
     size_t h = src.size(2);
-    size_t total = b * s * h;
-    int blocks = (total + BLOCK - 1) / BLOCK;
-    transpose3d_kernel<<<blocks, BLOCK>>>(src.data(), dst.data(), b, s, h);
+    dim3 threads(BLOCK);
+    dim3 blocks((h + threads.x - 1) / threads.x, s, b);
+    transpose3d_kernel<<<blocks, threads>>>(src.data(), dst.data(), b, s, h);
     CHECK_CUDA(cudaGetLastError());
 }
 
@@ -685,9 +675,9 @@ void transpose_bshd_to_bhsd(const Tensor& src, Tensor& dst) {
     size_t s = src.size(1);
     size_t h = src.size(2);
     size_t d = src.size(3);
-    size_t total = b * s * h * d;
-    int blocks = (total + BLOCK - 1) / BLOCK;
-    transpose4d_12_kernel<<<blocks, BLOCK>>>(src.data(), dst.data(), b, s, h, d);
+    int threads = static_cast<int>(std::min<size_t>(BLOCK, d));
+    dim3 blocks((s), h, b);
+    transpose4d_12_kernel<<<blocks, threads>>>(src.data(), dst.data(), b, s, h, d);
     CHECK_CUDA(cudaGetLastError());
 }
 

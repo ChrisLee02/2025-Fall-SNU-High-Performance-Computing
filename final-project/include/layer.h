@@ -4,6 +4,7 @@
 #include "config.h"
 #include <vector>
 #include <memory>
+#include <cuda_runtime.h>
 
 // RMSNorm Layer
 class RMSNorm {
@@ -51,12 +52,22 @@ public:
     void forward(const Tensor& x, Tensor& y, Tensor& router_logits);
     
 private:
+    void ensure_topk_capacity(size_t num_tokens);
+    void ensure_gate_capacity(size_t topk_total, size_t expert_hidden_size);
+
     Tensor gate_;  // router
     std::vector<MLP> experts_;
     Tensor expert_bias_;  // optional
     float** w1_ptrs_ = nullptr;
     float** w2_ptrs_ = nullptr;
     float** w3_ptrs_ = nullptr;
+    int* topk_idx_buf_ = nullptr;
+    float* topk_weight_buf_ = nullptr;
+    float* gate_out_buf_ = nullptr;
+    size_t topk_capacity_ = 0;
+    size_t gate_capacity_ = 0;
+    cudaStream_t moe_stream_{};
+    cudaEvent_t router_ready_event_{};
 };
 
 // Multi-Head Attention

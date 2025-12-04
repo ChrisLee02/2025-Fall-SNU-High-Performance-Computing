@@ -91,15 +91,14 @@ __global__ void route_topk_kernel(const float* router_logits,
     }
 }
 
-__global__ void compute_w1_w3_kernel(const float* x,
-                                     float** w1_ptrs,
-                                     float** w3_ptrs,
-                                     const int* topk_idx,
-                                     float* w1_out,
-                                     float* w3_out,
-                                     int hidden_size,
-                                     int expert_hidden_size,
-                                     int num_experts_per_tok) {
+__global__ void fused_w1_w3_gate_kernel(const float* x,
+                                        float** w1_ptrs,
+                                        float** w3_ptrs,
+                                        const int* topk_idx,
+                                        float* gate_out,
+                                        int hidden_size,
+                                        int expert_hidden_size,
+                                        int num_experts_per_tok) {
     int tok_k = blockIdx.x;
     int token = tok_k / num_experts_per_tok;
     int k = tok_k % num_experts_per_tok;
@@ -115,21 +114,10 @@ __global__ void compute_w1_w3_kernel(const float* x,
             s1 += w1[h] * xv;
             s3 += w3[h] * xv;
         }
+        float gate = s1 / (1.0f + expf(-s1));
         int base = tok_k * expert_hidden_size + d;
-        w1_out[base] = s1;
-        w3_out[base] = s3;
+        gate_out[base] = gate * s3;
     }
-}
-
-__global__ void gate_kernel(const float* w1_out,
-                            const float* w3_out,
-                            float* gate_out,
-                            int total) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    float v1 = w1_out[idx];
-    float v3 = w3_out[idx];
-    gate_out[idx] = (v1 / (1.0f + expf(-v1))) * v3;
 }
 
 __global__ void finalize_output_kernel(const float* x,
@@ -238,6 +226,8 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
         w2_ptrs_[i] = const_cast<float*>(experts_[i].w2().data());
         w3_ptrs_[i] = const_cast<float*>(experts_[i].w3().data());
     }
+    CHECK_CUDA(cudaStreamCreateWithFlags(&moe_stream_, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaEventCreateWithFlags(&router_ready_event_, cudaEventDisableTiming));
     
     // Load expert bias if used
     if (USE_EXPERT_BIAS) {
@@ -251,6 +241,11 @@ SparseMoeBlock::~SparseMoeBlock() {
     if (w1_ptrs_) CHECK_CUDA(cudaFree(w1_ptrs_));
     if (w2_ptrs_) CHECK_CUDA(cudaFree(w2_ptrs_));
     if (w3_ptrs_) CHECK_CUDA(cudaFree(w3_ptrs_));
+    if (topk_idx_buf_) CHECK_CUDA(cudaFree(topk_idx_buf_));
+    if (topk_weight_buf_) CHECK_CUDA(cudaFree(topk_weight_buf_));
+    if (gate_out_buf_) CHECK_CUDA(cudaFree(gate_out_buf_));
+    if (router_ready_event_) CHECK_CUDA(cudaEventDestroy(router_ready_event_));
+    if (moe_stream_) CHECK_CUDA(cudaStreamDestroy(moe_stream_));
 }
 
 void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) {
@@ -267,53 +262,73 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
 
     int num_tokens = static_cast<int>(batch * seq_len);
     int topk_total = num_tokens * NUM_EXPERTS_PER_TOK;
-    int* topk_idx = nullptr;
-    float* topk_weight = nullptr;
-    CHECK_CUDA(cudaMallocManaged(&topk_idx, topk_total * sizeof(int)));
-    CHECK_CUDA(cudaMallocManaged(&topk_weight, topk_total * sizeof(float)));
+    ensure_topk_capacity(num_tokens);
 
-    route_topk_kernel<<<num_tokens, 1>>>(router_logits.data(),
-                                         USE_EXPERT_BIAS ? expert_bias_.data() : nullptr,
-                                         topk_idx,
-                                         topk_weight,
-                                         num_tokens,
-                                         NUM_EXPERTS,
-                                         NUM_EXPERTS_PER_TOK,
-                                         USE_EXPERT_BIAS,
-                                         NORM_TOPK_PROB,
-                                         ROUTED_SCALING_FACTOR);
+    CHECK_CUDA(cudaEventRecord(router_ready_event_, 0));
+    CHECK_CUDA(cudaStreamWaitEvent(moe_stream_, router_ready_event_, 0));
+
+    route_topk_kernel<<<num_tokens, 1, 0, moe_stream_>>>(router_logits.data(),
+                                                         USE_EXPERT_BIAS ? expert_bias_.data() : nullptr,
+                                                         topk_idx_buf_,
+                                                         topk_weight_buf_,
+                                                         num_tokens,
+                                                         NUM_EXPERTS,
+                                                         NUM_EXPERTS_PER_TOK,
+                                                         USE_EXPERT_BIAS,
+                                                         NORM_TOPK_PROB,
+                                                         ROUTED_SCALING_FACTOR);
     CHECK_CUDA(cudaGetLastError());
 
     int expert_hidden_size = static_cast<int>(experts_[0].w1().size(0));
-    Tensor w1_out({static_cast<size_t>(topk_total), static_cast<size_t>(expert_hidden_size)});
-    Tensor w3_out({static_cast<size_t>(topk_total), static_cast<size_t>(expert_hidden_size)});
+    ensure_gate_capacity(topk_total, expert_hidden_size);
+    Tensor gate_out({static_cast<size_t>(topk_total), static_cast<size_t>(expert_hidden_size)},
+                    gate_out_buf_, false);
 
-    compute_w1_w3_kernel<<<topk_total, 256>>>(x_flat.data(), w1_ptrs_, w3_ptrs_, topk_idx,
-                                              w1_out.data(), w3_out.data(),
-                                              static_cast<int>(hidden_size), expert_hidden_size,
-                                              NUM_EXPERTS_PER_TOK);
-    CHECK_CUDA(cudaGetLastError());
-
-    Tensor gate_out({static_cast<size_t>(topk_total), static_cast<size_t>(expert_hidden_size)});
-    int gate_total = topk_total * expert_hidden_size;
-    gate_kernel<<<(gate_total + BLOCK - 1) / BLOCK, BLOCK>>>(w1_out.data(), w3_out.data(),
-                                                             gate_out.data(), gate_total);
+    fused_w1_w3_gate_kernel<<<topk_total, 256, 0, moe_stream_>>>(x_flat.data(), w1_ptrs_, w3_ptrs_,
+                                                                 topk_idx_buf_,
+                                                                 gate_out.data(),
+                                                                 static_cast<int>(hidden_size),
+                                                                 expert_hidden_size,
+                                                                 NUM_EXPERTS_PER_TOK);
     CHECK_CUDA(cudaGetLastError());
 
     Tensor y_flat({batch * seq_len, hidden_size});
-    finalize_output_kernel<<<num_tokens, 256>>>(x_flat.data(), w2_ptrs_, topk_idx,
-                                                topk_weight, gate_out.data(),
+    finalize_output_kernel<<<num_tokens, 256, 0, moe_stream_>>>(x_flat.data(), w2_ptrs_, topk_idx_buf_,
+                                                topk_weight_buf_, gate_out.data(),
                                                 y_flat.data(),
                                                 static_cast<int>(hidden_size),
                                                 expert_hidden_size,
                                                 NUM_EXPERTS_PER_TOK);
     CHECK_CUDA(cudaGetLastError());
-
-    CHECK_CUDA(cudaFree(topk_idx));
-    CHECK_CUDA(cudaFree(topk_weight));
+    CHECK_CUDA(cudaStreamSynchronize(moe_stream_));
 
     y_flat.reshape({batch, seq_len, hidden_size});
     y = std::move(y_flat);
+}
+
+void SparseMoeBlock::ensure_topk_capacity(size_t num_tokens) {
+    size_t required = num_tokens * NUM_EXPERTS_PER_TOK;
+    if (required <= topk_capacity_) return;
+    if (topk_idx_buf_) CHECK_CUDA(cudaFree(topk_idx_buf_));
+    if (topk_weight_buf_) CHECK_CUDA(cudaFree(topk_weight_buf_));
+    topk_capacity_ = required;
+    CHECK_CUDA(cudaMallocManaged(&topk_idx_buf_, topk_capacity_ * sizeof(int)));
+    CHECK_CUDA(cudaMallocManaged(&topk_weight_buf_, topk_capacity_ * sizeof(float)));
+    int dev = 0;
+    CHECK_CUDA(cudaGetDevice(&dev));
+    CHECK_CUDA(cudaMemPrefetchAsync(topk_idx_buf_, topk_capacity_ * sizeof(int), dev, moe_stream_));
+    CHECK_CUDA(cudaMemPrefetchAsync(topk_weight_buf_, topk_capacity_ * sizeof(float), dev, moe_stream_));
+}
+
+void SparseMoeBlock::ensure_gate_capacity(size_t topk_total, size_t expert_hidden_size) {
+    size_t required = topk_total * expert_hidden_size;
+    if (required <= gate_capacity_) return;
+    if (gate_out_buf_) CHECK_CUDA(cudaFree(gate_out_buf_));
+    gate_capacity_ = required;
+    CHECK_CUDA(cudaMallocManaged(&gate_out_buf_, gate_capacity_ * sizeof(float)));
+    int dev = 0;
+    CHECK_CUDA(cudaGetDevice(&dev));
+    CHECK_CUDA(cudaMemPrefetchAsync(gate_out_buf_, gate_capacity_ * sizeof(float), dev, moe_stream_));
 }
 
 // Attention implementation
