@@ -4,7 +4,6 @@
 #include "config.h"
 #include <vector>
 #include <memory>
-#include <cuda_runtime.h>
 
 // RMSNorm Layer
 class RMSNorm {
@@ -33,7 +32,8 @@ class MLP {
 public:
     MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file);
     void forward(const Tensor& x, Tensor& y);
-    
+
+    // [Added] Getters for MoE Expert weights
     const Tensor& w1() const { return w1_; }
     const Tensor& w2() const { return w2_; }
     const Tensor& w3() const { return w3_; }
@@ -48,26 +48,31 @@ private:
 class SparseMoeBlock {
 public:
     SparseMoeBlock(int layer_idx);
-    ~SparseMoeBlock();
+    ~SparseMoeBlock(); // Destructor added
     void forward(const Tensor& x, Tensor& y, Tensor& router_logits);
     
 private:
-    void ensure_topk_capacity(size_t num_tokens);
-    void ensure_gate_capacity(size_t topk_total, size_t expert_hidden_size);
-
     Tensor gate_;  // router
     std::vector<MLP> experts_;
     Tensor expert_bias_;  // optional
+    
+    // MoE Buffers (Device Pointers)
     float** w1_ptrs_ = nullptr;
     float** w2_ptrs_ = nullptr;
     float** w3_ptrs_ = nullptr;
+    
     int* topk_idx_buf_ = nullptr;
     float* topk_weight_buf_ = nullptr;
     float* gate_out_buf_ = nullptr;
+    
     size_t topk_capacity_ = 0;
     size_t gate_capacity_ = 0;
-    cudaStream_t moe_stream_{};
-    cudaEvent_t router_ready_event_{};
+    
+    cudaStream_t moe_stream_ = nullptr;
+    cudaEvent_t router_ready_event_ = nullptr;
+
+    void ensure_topk_capacity(size_t num_tokens);
+    void ensure_gate_capacity(size_t topk_total, size_t expert_hidden_size);
 };
 
 // Multi-Head Attention

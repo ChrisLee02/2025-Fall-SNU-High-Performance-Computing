@@ -92,8 +92,10 @@ void parse_args(int argc, char **argv) {
 }
 
 int main(int argc, char* argv[]) {
-    int mpi_rank, mpi_size;
-    MPI_Init(&argc, &argv);
+    int mpi_rank, mpi_size, provided;
+    
+    // MPI Init Thread Funneled
+    MPI_Init_thread(&argc, &argv, MPI_THREAD_FUNNELED, &provided);
     MPI_Comm_rank(MPI_COMM_WORLD, &mpi_rank);
     MPI_Comm_size(MPI_COMM_WORLD, &mpi_size);
 
@@ -159,19 +161,35 @@ int main(int argc, char* argv[]) {
         CHECK_CUDA(cudaMallocHost(&outputs, num_samples * VOCAB_SIZE * sizeof(float)));
     }
 
+    // Broadcast sequence length to all ranks
+    MPI_Bcast(&seq_length, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
     // Load model
     if (mpi_rank == 0) fprintf(stdout, "Loading model from %s...", model_file.c_str());
     LFM2Model model(model_file);
 
+    // [FIX START] Prepare and Broadcast Input Data ---------------------
+    // 모든 랭크가 입력을 받을 공간을 확보해야 합니다.
+    std::vector<int> batch_in(num_samples * seq_length);
+
+    if(mpi_rank == 0) {
+        // Rank 0은 inputs 포인터에서 벡터로 복사
+        std::copy(inputs, inputs + num_samples * seq_length, batch_in.begin());
+    }
+
+    // [중요] Rank 0이 가지고 있는 입력 데이터를 모든 랭크에 뿌려줍니다.
+    // 이게 없으면 Rank 1,2,3은 0으로 채워진 입력을 처리하여 쓰레기 값을 만듭니다.
+    MPI_Bcast(batch_in.data(), num_samples * seq_length, MPI_INT, 0, MPI_COMM_WORLD);
+    // [FIX END] --------------------------------------------------------
+
     /* Warm-up */
-    if (run_warmup && mpi_rank == 0) {
-        fprintf(stdout, "Warming up...");
-        std::vector<int> warmup_input(inputs, inputs + seq_length);
+    if (run_warmup) {
+        if (mpi_rank == 0) fprintf(stdout, "Warming up...");
         Tensor warmup_logits;
-        for (int i = 0; i < 3; i++) {
-            model.forward(warmup_input, warmup_logits);
+        if (num_samples > 0) {
+             model.forward(batch_in, num_samples, seq_length, warmup_logits);
         }
-        fprintf(stdout, "Done!\n\n");
+        if (mpi_rank == 0) fprintf(stdout, "Done!\n\n");
     }
 
     ////////////////////////////////////////////////////////////////////
@@ -185,42 +203,36 @@ int main(int argc, char* argv[]) {
         fflush(stdout);
     }
 
+    // Reset devices
     for (size_t i = 0; i < 4; i++) {
         CHECK_CUDA(cudaSetDevice(i));
         CHECK_CUDA(cudaDeviceSynchronize());
     }
     CHECK_CUDA(cudaSetDevice(0));
+    
     MPI_Barrier(MPI_COMM_WORLD);
 
     if (mpi_rank == 0) st = get_time();
 
-    /* Call the main computation */
-    if (mpi_rank == 0) {
-        for (int sample_idx = 0; sample_idx < num_samples; sample_idx++) {
-            // Get input for this sample
-            std::vector<int> input_ids_vec(inputs + sample_idx * seq_length, 
-                                          inputs + (sample_idx + 1) * seq_length);
-            
-            // Run forward pass
-            Tensor logits;
-            model.forward(input_ids_vec, logits);
-            
-            // Copy logits to output buffer
-            for (size_t i = 0; i < VOCAB_SIZE; i++) {
-                outputs[sample_idx * VOCAB_SIZE + i] = logits.at(0, i);
-            }
-        }
-    }
+    /* Call the batched computation */
+    Tensor logits;
+    // 이제 모든 Rank가 올바른 batch_in 값을 가지고 수행합니다.
+    model.forward(batch_in, num_samples, seq_length, logits);
 
-    for (size_t i = 0; i < 4; i++) {
-        CHECK_CUDA(cudaSetDevice(i));
-        CHECK_CUDA(cudaDeviceSynchronize());
-    }
-    CHECK_CUDA(cudaSetDevice(0));
     MPI_Barrier(MPI_COMM_WORLD);
-
+    
     if (mpi_rank == 0) {
         et = get_time();
+    }
+
+    // Transfer results from Rank 3 to Rank 0
+    if (mpi_rank == 3) {
+        std::vector<float> res(num_samples * VOCAB_SIZE);
+        logits.to_host(res);
+        MPI_Send(res.data(), res.size(), MPI_FLOAT, 0, 99, MPI_COMM_WORLD);
+    } else if (mpi_rank == 0) {
+        MPI_Recv(outputs, num_samples * VOCAB_SIZE, MPI_FLOAT, 3, 99, MPI_COMM_WORLD, MPI_STATUS_IGNORE);
+        
         /* Print the result */
         fprintf(stdout, "Done!\n");
         fprintf(stdout, "Elapsed time: %lf (sec)\n", et - st);
@@ -251,14 +263,12 @@ int main(int argc, char* argv[]) {
             std::cout << "=" << std::string(58, '=') << std::endl;
             std::cout << std::endl;
         
-            // Read answer file header
             int32_t ans_num_samples = read_int32(ansfile);
             int32_t ans_vocab_size = read_int32(ansfile);
         
-            // Reopen outputs.bin to read for comparison
             std::ifstream outfile_read(output_file, std::ios::binary);
             int32_t out_num_samples = read_int32(outfile_read);
-            (void)read_int32(outfile_read); // out_vocab_size - not used
+            (void)read_int32(outfile_read);
         
             int num_compare = std::min(num_samples, std::min(ans_num_samples, out_num_samples));
             std::cout << "Comparing " << num_compare << " samples..." << std::endl;
@@ -277,7 +287,6 @@ int main(int argc, char* argv[]) {
                 std::vector<float> output_logits(VOCAB_SIZE);
                 std::vector<float> answer_logits(VOCAB_SIZE);
                 
-                // Read logits from both files
                 for (size_t i = 0; i < VOCAB_SIZE; i++) {
                     output_logits[i] = read_float(outfile_read);
                 }
@@ -286,11 +295,10 @@ int main(int argc, char* argv[]) {
                     if (i < static_cast<int32_t>(VOCAB_SIZE)) {
                         answer_logits[i] = read_float(ansfile);
                     } else {
-                        read_float(ansfile); // Skip extra values
+                        read_float(ansfile);
                     }
                 }
                 
-                // Compare values
                 for (size_t i = 0; i < VOCAB_SIZE; i++) {
                     float diff = std::abs(output_logits[i] - answer_logits[i]);
                     total_values++;
@@ -305,7 +313,6 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 
-                // Check top-1 prediction
                 int top1_output = std::max_element(output_logits.begin(), output_logits.end()) - output_logits.begin();
                 int top1_answer = std::max_element(answer_logits.begin(), answer_logits.end()) - answer_logits.begin();
                 
@@ -319,12 +326,10 @@ int main(int argc, char* argv[]) {
             
             std::cout << std::endl;
             
-            // Print top-1 accuracy
             float top1_accuracy = (float)top1_matches / num_compare * 100.0f;
             std::cout << "Top-1 Prediction Accuracy: " << top1_accuracy << "% " 
                       << "(" << top1_matches << "/" << num_compare << ")" << std::endl;
             
-            // Final verdict
             if (mismatches == 0) {
                 fprintf(stdout, "VALID\n");
             } else {
@@ -341,12 +346,10 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Free pinned memory
         CHECK_CUDA(cudaFreeHost(inputs));
         CHECK_CUDA(cudaFreeHost(outputs));
     }
 
-    /* MPI Finalization */
     MPI_Finalize();
     return 0;
 }
