@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <cuda_runtime.h>
 
 /* Macro for checking CUDA errors */
 #define CHECK_CUDA(call)                                                 \
@@ -113,6 +114,10 @@ namespace tensor_ops {
     void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor& sin);
     void compute_rope_embeddings(size_t head_dim, size_t max_seq_len, float theta, 
                                  Tensor& cos, Tensor& sin);
+    
+    // Layout helpers
+    void transpose_bsh_to_bhs(const Tensor& src, Tensor& dst);
+    void transpose_bshd_to_bhsd(const Tensor& src, Tensor& dst);
     
     // Repeat KV for GQA (Grouped Query Attention)
     void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y);

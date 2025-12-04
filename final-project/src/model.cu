@@ -6,6 +6,160 @@
 #include <algorithm>
 #include <random>
 #include <cstring>
+#include <cfloat>
+#include <cuda_runtime.h>
+
+namespace {
+
+constexpr int BLOCK = 256;
+__global__ void add_bias_kernel(float* data, const float* bias, size_t rows, size_t cols) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = rows * cols;
+    if (idx >= total) return;
+    size_t col = idx % cols;
+    data[idx] += bias[col];
+}
+
+__global__ void embedding_lookup_kernel(const int* ids, const float* embedding,
+                                        float* out, int seq_len, int hidden_size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * hidden_size;
+    if (idx >= total) return;
+    int token = idx / hidden_size;
+    int d = idx % hidden_size;
+    int id = ids[token];
+    out[idx] = embedding[id * hidden_size + d];
+}
+
+__global__ void causal_mask_kernel(float* scores, int seq_len) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = seq_len * seq_len;
+    if (idx >= total) return;
+    int row = idx / seq_len;
+    int col = idx % seq_len;
+    if (col > row) scores[idx] = -INFINITY;
+}
+
+// MoE helper kernels (duplicated to keep this TU self-contained)
+__device__ inline float sigmoidf_device(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__global__ void route_topk_kernel(const float* router_logits,
+                                  const float* expert_bias,
+                                  int* topk_idx,
+                                  float* topk_weight,
+                                  int num_tokens,
+                                  int num_experts,
+                                  int num_experts_per_tok,
+                                  bool use_bias,
+                                  bool norm_topk,
+                                  float scaling) {
+    int t = blockIdx.x;
+    if (t >= num_tokens || threadIdx.x > 0) return;
+    float weights[64];
+    float scores[64];
+    for (int e = 0; e < num_experts; ++e) {
+        float logit = router_logits[t * num_experts + e];
+        float w = sigmoidf_device(logit);
+        weights[e] = w;
+        scores[e] = use_bias ? (w + (expert_bias ? expert_bias[e] : 0.0f)) : w;
+    }
+    float selected[8];
+    for (int k = 0; k < num_experts_per_tok; ++k) {
+        int best = -1;
+        float best_score = -1e20f;
+        for (int e = 0; e < num_experts; ++e) {
+            if (scores[e] > best_score) {
+                best_score = scores[e];
+                best = e;
+            }
+        }
+        topk_idx[t * num_experts_per_tok + k] = best;
+        selected[k] = weights[best];
+        scores[best] = -1e20f;
+    }
+    if (norm_topk) {
+        float sum = 0.0f;
+        for (int k = 0; k < num_experts_per_tok; ++k) sum += selected[k];
+        if (sum > 1e-6f) {
+            for (int k = 0; k < num_experts_per_tok; ++k) selected[k] /= sum;
+        }
+    }
+    for (int k = 0; k < num_experts_per_tok; ++k) {
+        topk_weight[t * num_experts_per_tok + k] = selected[k] * scaling;
+    }
+}
+
+__global__ void compute_w1_w3_kernel(const float* x,
+                                     float** w1_ptrs,
+                                     float** w3_ptrs,
+                                     const int* topk_idx,
+                                     float* w1_out,
+                                     float* w3_out,
+                                     int hidden_size,
+                                     int expert_hidden_size,
+                                     int num_experts_per_tok) {
+    int tok_k = blockIdx.x;
+    int token = tok_k / num_experts_per_tok;
+    int k = tok_k % num_experts_per_tok;
+    int expert = topk_idx[token * num_experts_per_tok + k];
+    const float* x_ptr = x + token * hidden_size;
+
+    for (int d = threadIdx.x; d < expert_hidden_size; d += blockDim.x) {
+        const float* w1 = w1_ptrs[expert] + d * hidden_size;
+        const float* w3 = w3_ptrs[expert] + d * hidden_size;
+        float s1 = 0.0f, s3 = 0.0f;
+        for (int h = 0; h < hidden_size; ++h) {
+            float xv = x_ptr[h];
+            s1 += w1[h] * xv;
+            s3 += w3[h] * xv;
+        }
+        int base = tok_k * expert_hidden_size + d;
+        w1_out[base] = s1;
+        w3_out[base] = s3;
+    }
+}
+
+__global__ void gate_kernel(const float* w1_out,
+                            const float* w3_out,
+                            float* gate_out,
+                            int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float v1 = w1_out[idx];
+    float v3 = w3_out[idx];
+    gate_out[idx] = (v1 / (1.0f + expf(-v1))) * v3;
+}
+
+__global__ void finalize_output_kernel(const float* x,
+                                       float** w2_ptrs,
+                                       const int* topk_idx,
+                                       const float* topk_weight,
+                                       const float* gate_out,
+                                       float* output,
+                                       int hidden_size,
+                                       int expert_hidden_size,
+                                       int num_experts_per_tok) {
+    int token = blockIdx.x;
+    for (int h = threadIdx.x; h < hidden_size; h += blockDim.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < num_experts_per_tok; ++k) {
+            int expert = topk_idx[token * num_experts_per_tok + k];
+            float weight = topk_weight[token * num_experts_per_tok + k];
+            const float* w2 = w2_ptrs[expert] + h * expert_hidden_size;
+            const float* gate = gate_out + (token * num_experts_per_tok + k) * expert_hidden_size;
+            float sum = 0.0f;
+            for (int d = 0; d < expert_hidden_size; ++d) {
+                sum += w2[d] * gate[d];
+            }
+            acc += weight * sum;
+        }
+        output[token * hidden_size + h] = acc;
+    }
+}
+
+} // namespace
 
 // Global model loader (definition)
 std::unique_ptr<ModelLoader> g_model_loader;
@@ -55,12 +209,7 @@ void MLP::forward(const Tensor& x, Tensor& y) {
     
     // Reshape and assign to output
     y_flat.reshape({batch, seq_len, hidden_size});
-    
-    // If y is not allocated, allocate it
-    if (y.size() == 0) {
-        y = Tensor({batch, seq_len, hidden_size});
-    }
-    std::memcpy(y.data(), y_flat.data(), y.size() * sizeof(float));
+    y = std::move(y_flat);
 }
 
 // SparseMoeBlock implementation
@@ -80,6 +229,15 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
         
         experts_.emplace_back(ss_w1.str(), ss_w2.str(), ss_w3.str());
     }
+
+    CHECK_CUDA(cudaMallocManaged(&w1_ptrs_, NUM_EXPERTS * sizeof(float*)));
+    CHECK_CUDA(cudaMallocManaged(&w2_ptrs_, NUM_EXPERTS * sizeof(float*)));
+    CHECK_CUDA(cudaMallocManaged(&w3_ptrs_, NUM_EXPERTS * sizeof(float*)));
+    for (size_t i = 0; i < NUM_EXPERTS; ++i) {
+        w1_ptrs_[i] = const_cast<float*>(experts_[i].w1().data());
+        w2_ptrs_[i] = const_cast<float*>(experts_[i].w2().data());
+        w3_ptrs_[i] = const_cast<float*>(experts_[i].w3().data());
+    }
     
     // Load expert bias if used
     if (USE_EXPERT_BIAS) {
@@ -89,65 +247,10 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx) {
     }
 }
 
-void SparseMoeBlock::route_tokens(const Tensor& router_logits, 
-                                   std::vector<int>& top_k_indices,
-                                   std::vector<float>& top_k_weights) {
-    // router_logits: (batch * seq_len, num_experts)
-    size_t num_tokens = router_logits.size(0);
-    
-    top_k_indices.resize(num_tokens * NUM_EXPERTS_PER_TOK);
-    top_k_weights.resize(num_tokens * NUM_EXPERTS_PER_TOK);
-    
-    for (size_t t = 0; t < num_tokens; t++) {
-        // Apply sigmoid to get routing weights
-        std::vector<float> routing_weights(NUM_EXPERTS);
-        for (size_t e = 0; e < NUM_EXPERTS; e++) {
-            float logit = router_logits.at(t, e);
-            routing_weights[e] = 1.0f / (1.0f + std::exp(-logit));
-        }
-        
-        // Prepare scores for selection (with bias if used)
-        std::vector<std::pair<float, int>> scores(NUM_EXPERTS);
-        if (USE_EXPERT_BIAS) {
-            for (size_t e = 0; e < NUM_EXPERTS; e++) {
-                scores[e] = {routing_weights[e] + expert_bias_[e], e};
-            }
-        } else {
-            for (size_t e = 0; e < NUM_EXPERTS; e++) {
-                scores[e] = {routing_weights[e], e};
-            }
-        }
-        
-        // Sort and get top-k based on scores
-        std::partial_sort(scores.begin(), scores.begin() + NUM_EXPERTS_PER_TOK, scores.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
-        
-        // Get selected expert indices and their routing weights (from original sigmoid, not with bias)
-        std::vector<float> selected_weights(NUM_EXPERTS_PER_TOK);
-        for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            int expert_idx = scores[k].second;
-            top_k_indices[t * NUM_EXPERTS_PER_TOK + k] = expert_idx;
-            selected_weights[k] = routing_weights[expert_idx];  // Use original sigmoid weight
-        }
-        
-        // Normalize by sum (not softmax!) - matches Python: routing_weights / routing_weights.sum()
-        if (NORM_TOPK_PROB) {
-            float sum = 0.0f;
-            for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-                sum += selected_weights[k];
-            }
-            if (sum > 1e-6f) {  // Python uses 1e-6 epsilon
-                for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-                    selected_weights[k] /= sum;
-                }
-            }
-        }
-        
-        // Apply scaling factor and store
-        for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            top_k_weights[t * NUM_EXPERTS_PER_TOK + k] = selected_weights[k] * ROUTED_SCALING_FACTOR;
-        }
-    }
+SparseMoeBlock::~SparseMoeBlock() {
+    if (w1_ptrs_) CHECK_CUDA(cudaFree(w1_ptrs_));
+    if (w2_ptrs_) CHECK_CUDA(cudaFree(w2_ptrs_));
+    if (w3_ptrs_) CHECK_CUDA(cudaFree(w3_ptrs_));
 }
 
 void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) {
@@ -159,44 +262,58 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits) 
     // Flatten
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
-    // Compute router logits
     router_logits = Tensor({batch * seq_len, NUM_EXPERTS});
     tensor_ops::matmul_transposed(x_flat, gate_, router_logits);
-    
-    // Route tokens
-    std::vector<int> top_k_indices;
-    std::vector<float> top_k_weights;
-    route_tokens(router_logits, top_k_indices, top_k_weights);
-    
-    // Initialize output
-    y = Tensor({batch, seq_len, hidden_size});
-    y.zero();
-    
-    // Process each token through selected experts
-    for (size_t t = 0; t < batch * seq_len; t++) {
-        size_t b = t / seq_len;
-        size_t s = t % seq_len;
-        
-        for (size_t k = 0; k < NUM_EXPERTS_PER_TOK; k++) {
-            int expert_idx = top_k_indices[t * NUM_EXPERTS_PER_TOK + k];
-            float weight = top_k_weights[t * NUM_EXPERTS_PER_TOK + k];
-            
-            // Get token input
-            Tensor token_in({1, 1, hidden_size});
-            for (size_t h = 0; h < hidden_size; h++) {
-                token_in.at(0, 0, h) = x_flat.at(t, h);
-            }
-            
-            // Expert forward
-            Tensor expert_out({1, 1, hidden_size});
-            experts_[expert_idx].forward(token_in, expert_out);
-            
-            // Add weighted output directly to y (no view)
-            for (size_t h = 0; h < hidden_size; h++) {
-                y.at(b, s, h) += weight * expert_out.at(0, 0, h);
-            }
-        }
-    }
+
+    int num_tokens = static_cast<int>(batch * seq_len);
+    int topk_total = num_tokens * NUM_EXPERTS_PER_TOK;
+    int* topk_idx = nullptr;
+    float* topk_weight = nullptr;
+    CHECK_CUDA(cudaMallocManaged(&topk_idx, topk_total * sizeof(int)));
+    CHECK_CUDA(cudaMallocManaged(&topk_weight, topk_total * sizeof(float)));
+
+    route_topk_kernel<<<num_tokens, 1>>>(router_logits.data(),
+                                         USE_EXPERT_BIAS ? expert_bias_.data() : nullptr,
+                                         topk_idx,
+                                         topk_weight,
+                                         num_tokens,
+                                         NUM_EXPERTS,
+                                         NUM_EXPERTS_PER_TOK,
+                                         USE_EXPERT_BIAS,
+                                         NORM_TOPK_PROB,
+                                         ROUTED_SCALING_FACTOR);
+    CHECK_CUDA(cudaGetLastError());
+
+    int expert_hidden_size = static_cast<int>(experts_[0].w1().size(0));
+    Tensor w1_out({static_cast<size_t>(topk_total), static_cast<size_t>(expert_hidden_size)});
+    Tensor w3_out({static_cast<size_t>(topk_total), static_cast<size_t>(expert_hidden_size)});
+
+    compute_w1_w3_kernel<<<topk_total, 256>>>(x_flat.data(), w1_ptrs_, w3_ptrs_, topk_idx,
+                                              w1_out.data(), w3_out.data(),
+                                              static_cast<int>(hidden_size), expert_hidden_size,
+                                              NUM_EXPERTS_PER_TOK);
+    CHECK_CUDA(cudaGetLastError());
+
+    Tensor gate_out({static_cast<size_t>(topk_total), static_cast<size_t>(expert_hidden_size)});
+    int gate_total = topk_total * expert_hidden_size;
+    gate_kernel<<<(gate_total + BLOCK - 1) / BLOCK, BLOCK>>>(w1_out.data(), w3_out.data(),
+                                                             gate_out.data(), gate_total);
+    CHECK_CUDA(cudaGetLastError());
+
+    Tensor y_flat({batch * seq_len, hidden_size});
+    finalize_output_kernel<<<num_tokens, 256>>>(x_flat.data(), w2_ptrs_, topk_idx,
+                                                topk_weight, gate_out.data(),
+                                                y_flat.data(),
+                                                static_cast<int>(hidden_size),
+                                                expert_hidden_size,
+                                                NUM_EXPERTS_PER_TOK);
+    CHECK_CUDA(cudaGetLastError());
+
+    CHECK_CUDA(cudaFree(topk_idx));
+    CHECK_CUDA(cudaFree(topk_weight));
+
+    y_flat.reshape({batch, seq_len, hidden_size});
+    y = std::move(y_flat);
 }
 
 // Attention implementation
@@ -220,6 +337,7 @@ Attention::Attention(int layer_idx) : layer_idx_(layer_idx) {
 
 void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                        const Tensor* attention_mask, Tensor& output) {
+    (void)attention_mask;
     // x: (batch, seq_len, hidden_size)
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
@@ -237,127 +355,68 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     tensor_ops::matmul_transposed(x_flat, k_proj_, k_proj_out);
     tensor_ops::matmul_transposed(x_flat, v_proj_, v_proj_out);
     
-    // Reshape to (batch, seq_len, num_heads, head_dim) for layernorm
-    Tensor q_reshaped({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM});
-    Tensor k_reshaped({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
-    Tensor v_reshaped({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
-    
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t h = 0; h < NUM_ATTENTION_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    q_reshaped.at(b, s, h, d) = q_proj_out.at(b * seq_len + s, h * HEAD_DIM + d);
-                }
-            }
-            for (size_t h = 0; h < NUM_KEY_VALUE_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    k_reshaped.at(b, s, h, d) = k_proj_out.at(b * seq_len + s, h * HEAD_DIM + d);
-                    v_reshaped.at(b, s, h, d) = v_proj_out.at(b * seq_len + s, h * HEAD_DIM + d);
-                }
-            }
-        }
-    }
-    
-    // Apply layernorm to Q and K (normalizes over last dim = head_dim)
+    Tensor q_reshaped = q_proj_out.view({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM});
+    Tensor k_reshaped = k_proj_out.view({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
+    Tensor v_reshaped = v_proj_out.view({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
+
     Tensor q_normed({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM});
     Tensor k_normed({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
     q_layernorm_->forward(q_reshaped, q_normed);
     k_layernorm_->forward(k_reshaped, k_normed);
-    
-    // Transpose to (batch, num_heads, seq_len, head_dim) for attention
+
     Tensor q({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM});
     Tensor k({batch, NUM_KEY_VALUE_HEADS, seq_len, HEAD_DIM});
     Tensor v({batch, NUM_KEY_VALUE_HEADS, seq_len, HEAD_DIM});
-    
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t h = 0; h < NUM_ATTENTION_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    q.at(b, h, s, d) = q_normed.at(b, s, h, d);
-                }
-            }
-            for (size_t h = 0; h < NUM_KEY_VALUE_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    k.at(b, h, s, d) = k_normed.at(b, s, h, d);
-                    v.at(b, h, s, d) = v_reshaped.at(b, s, h, d);
-                }
-            }
-        }
-    }
-    
-    // Apply RoPE
+    tensor_ops::transpose_bshd_to_bhsd(q_normed, q);
+    tensor_ops::transpose_bshd_to_bhsd(k_normed, k);
+    tensor_ops::transpose_bshd_to_bhsd(v_reshaped, v);
+
     tensor_ops::apply_rotary_pos_emb(q, k, cos, sin);
-    
-    // Repeat K, V for GQA
+
     Tensor k_repeated({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM});
     Tensor v_repeated({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM});
     tensor_ops::repeat_kv(k, NUM_KEY_VALUE_GROUPS, k_repeated);
     tensor_ops::repeat_kv(v, NUM_KEY_VALUE_GROUPS, v_repeated);
-    
-    // Compute attention
+
     float scale = 1.0f / std::sqrt((float)HEAD_DIM);
     Tensor attn_output({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM});
-    
+
     for (size_t b = 0; b < batch; b++) {
         for (size_t h = 0; h < NUM_ATTENTION_HEADS; h++) {
-            // Compute Q @ K^T
+            Tensor q_head({seq_len, HEAD_DIM},
+                          q.data() + ((b * NUM_ATTENTION_HEADS + h) * seq_len * HEAD_DIM),
+                          false);
+            Tensor k_head({seq_len, HEAD_DIM},
+                          k_repeated.data() + ((b * NUM_ATTENTION_HEADS + h) * seq_len * HEAD_DIM),
+                          false);
+            Tensor v_head({seq_len, HEAD_DIM},
+                          v_repeated.data() + ((b * NUM_ATTENTION_HEADS + h) * seq_len * HEAD_DIM),
+                          false);
             Tensor scores({seq_len, seq_len});
-            for (size_t i = 0; i < seq_len; i++) {
-                for (size_t j = 0; j < seq_len; j++) {
-                    float sum = 0.0f;
-                    for (size_t d = 0; d < HEAD_DIM; d++) {
-                        sum += q.at(b, h, i, d) * k_repeated.at(b, h, j, d);
-                    }
-                    scores.at(i, j) = sum * scale;
-                }
-            }
-            
-            // Apply causal mask
-            for (size_t i = 0; i < seq_len; i++) {
-                for (size_t j = i + 1; j < seq_len; j++) {
-                    scores.at(i, j) = -INFINITY;
-                }
-            }
-            
-            // Softmax
+            tensor_ops::matmul_transposed(q_head, k_head, scores);
+            tensor_ops::mul_scalar(scores, scale, scores);
+            int total = static_cast<int>(seq_len * seq_len);
+            causal_mask_kernel<<<(total + BLOCK - 1) / BLOCK, BLOCK>>>(scores.data(), static_cast<int>(seq_len));
+            CHECK_CUDA(cudaGetLastError());
             Tensor attn_weights({seq_len, seq_len});
             tensor_ops::softmax(scores, attn_weights, -1);
-            
-            // Multiply by V
-            for (size_t i = 0; i < seq_len; i++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    float sum = 0.0f;
-                    for (size_t j = 0; j < seq_len; j++) {
-                        sum += attn_weights.at(i, j) * v_repeated.at(b, h, j, d);
-                    }
-                    attn_output.at(b, h, i, d) = sum;
-                }
-            }
+
+            Tensor attn_head({seq_len, HEAD_DIM});
+            tensor_ops::matmul(attn_weights, v_head, attn_head);
+            size_t offset = ((b * NUM_ATTENTION_HEADS + h) * seq_len) * HEAD_DIM;
+            CHECK_CUDA(cudaMemcpy(attn_output.data() + offset, attn_head.data(),
+                                  seq_len * HEAD_DIM * sizeof(float), cudaMemcpyDeviceToDevice));
         }
     }
-    
-    // Reshape and project output
-    Tensor attn_flat({batch * seq_len, hidden_size});
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t h = 0; h < NUM_ATTENTION_HEADS; h++) {
-                for (size_t d = 0; d < HEAD_DIM; d++) {
-                    attn_flat.at(b * seq_len + s, h * HEAD_DIM + d) = attn_output.at(b, h, s, d);
-                }
-            }
-        }
-    }
-    
+
+    Tensor attn_transposed({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM});
+    tensor_ops::transpose_bshd_to_bhsd(attn_output, attn_transposed);
+    Tensor attn_flat = attn_transposed.view({batch * seq_len, hidden_size});
+
     Tensor output_flat({batch * seq_len, hidden_size});
     tensor_ops::matmul_transposed(attn_flat, o_proj_, output_flat);
-    
     output_flat.reshape({batch, seq_len, hidden_size});
-    
-    // Allocate output if needed
-    if (output.size() == 0) {
-        output = Tensor({batch, seq_len, hidden_size});
-    }
-    std::memcpy(output.data(), output_flat.data(), output.size() * sizeof(float));
+    output = std::move(output_flat);
 }
 
 // ShortConv implementation
@@ -408,37 +467,21 @@ void ShortConv::forward(const Tensor& x, Tensor& y) {
     
     // Add bias if present
     if (USE_CONV_BIAS && in_proj_bias_.size() > 0) {
-        for (size_t i = 0; i < batch * seq_len; i++) {
-            for (size_t j = 0; j < 3 * hidden_size; j++) {
-                in_proj_out.at(i, j) += in_proj_bias_[j];
-            }
-        }
+        int total = static_cast<int>(batch * seq_len * 3 * hidden_size);
+        add_bias_kernel<<<(total + BLOCK - 1) / BLOCK, BLOCK>>>(in_proj_out.data(),
+                                                                in_proj_bias_.data(),
+                                                                batch * seq_len,
+                                                                3 * hidden_size);
+        CHECK_CUDA(cudaGetLastError());
     }
     
-    // Reshape and transpose: (batch, seq_len, 3*hidden_size) -> (batch, 3*hidden_size, seq_len)
+    Tensor BCx_seq = in_proj_out.view({batch, seq_len, 3 * hidden_size});
     Tensor BCx({batch, 3 * hidden_size, seq_len});
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t c = 0; c < 3 * hidden_size; c++) {
-                BCx.at(b, c, s) = in_proj_out.at(b * seq_len + s, c);
-            }
-        }
-    }
+    tensor_ops::transpose_bsh_to_bhs(BCx_seq, BCx);
     
-    // Split into 3 parts along channel dim: B, C, x_gate (each: batch, hidden_size, seq_len)
-    Tensor B({batch, hidden_size, seq_len});
-    Tensor C({batch, hidden_size, seq_len});
-    Tensor x_gate({batch, hidden_size, seq_len});
-    
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t h = 0; h < hidden_size; h++) {
-            for (size_t s = 0; s < seq_len; s++) {
-                B.at(b, h, s) = BCx.at(b, h, s);
-                C.at(b, h, s) = BCx.at(b, h + hidden_size, s);
-                x_gate.at(b, h, s) = BCx.at(b, h + 2 * hidden_size, s);
-            }
-        }
-    }
+    Tensor B({batch, hidden_size, seq_len}, BCx.data(), false);
+    Tensor C({batch, hidden_size, seq_len}, BCx.data() + hidden_size * seq_len, false);
+    Tensor x_gate({batch, hidden_size, seq_len}, BCx.data() + 2 * hidden_size * seq_len, false);
     
     // Bx = B * x_gate (element-wise)
     Tensor Bx({batch, hidden_size, seq_len});
@@ -452,15 +495,8 @@ void ShortConv::forward(const Tensor& x, Tensor& y) {
     Tensor y_pre({batch, hidden_size, seq_len});
     tensor_ops::mul(C, conv_out, y_pre);
     
-    // Transpose back: (batch, hidden_size, seq_len) -> (batch, seq_len, hidden_size)
     Tensor y_pre_transposed({batch, seq_len, hidden_size});
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t s = 0; s < seq_len; s++) {
-            for (size_t h = 0; h < hidden_size; h++) {
-                y_pre_transposed.at(b, s, h) = y_pre.at(b, h, s);
-            }
-        }
-    }
+    tensor_ops::transpose_bsh_to_bhs(y_pre, y_pre_transposed);
     
     // out_proj: (batch*seq_len, hidden_size) @ (hidden_size, hidden_size)^T -> (batch*seq_len, hidden_size)
     Tensor y_pre_flat = y_pre_transposed.view({batch * seq_len, hidden_size});
@@ -469,20 +505,17 @@ void ShortConv::forward(const Tensor& x, Tensor& y) {
     
     // Add bias if present
     if (USE_CONV_BIAS && out_proj_bias_.size() > 0) {
-        for (size_t i = 0; i < batch * seq_len; i++) {
-            for (size_t j = 0; j < hidden_size; j++) {
-                y_flat.at(i, j) += out_proj_bias_[j];
-            }
-        }
+        int total = static_cast<int>(batch * seq_len * hidden_size);
+        add_bias_kernel<<<(total + BLOCK - 1) / BLOCK, BLOCK>>>(y_flat.data(),
+                                                                out_proj_bias_.data(),
+                                                                batch * seq_len,
+                                                                hidden_size);
+        CHECK_CUDA(cudaGetLastError());
     }
     
     // Reshape back to (batch, seq_len, hidden_size)
     y_flat.reshape({batch, seq_len, hidden_size});
-    
-    if (y.size() == 0) {
-        y = Tensor({batch, seq_len, hidden_size});
-    }
-    std::memcpy(y.data(), y_flat.data(), y.size() * sizeof(float));
+    y = std::move(y_flat);
 }
 
 // DecoderLayer implementation
@@ -519,6 +552,7 @@ DecoderLayer::DecoderLayer(int layer_idx, bool is_attention_layer)
 
 void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                           const Tensor* attention_mask, Tensor& output) {
+    (void)attention_mask;
     // Input norm
     Tensor normed_input(x.shape());
     input_layernorm_->forward(x, normed_input);
@@ -614,12 +648,15 @@ void LFM2Model::forward(const std::vector<int>& input_ids, Tensor& logits) {
     
     // Embedding lookup
     Tensor hidden_states({batch, seq_len, HIDDEN_SIZE});
-    for (size_t i = 0; i < seq_len; i++) {
-        int token_id = input_ids[i];
-        for (size_t j = 0; j < HIDDEN_SIZE; j++) {
-            hidden_states.at(0, i, j) = embed_tokens_.at(token_id, j);
-        }
-    }
+    int* ids_dev = nullptr;
+    CHECK_CUDA(cudaMallocManaged(&ids_dev, seq_len * sizeof(int)));
+    std::memcpy(ids_dev, input_ids.data(), seq_len * sizeof(int));
+    int total_embed = static_cast<int>(seq_len * HIDDEN_SIZE);
+    embedding_lookup_kernel<<<(total_embed + BLOCK - 1) / BLOCK, BLOCK>>>(
+        ids_dev, embed_tokens_.data(), hidden_states.data(),
+        static_cast<int>(seq_len), static_cast<int>(HIDDEN_SIZE));
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(cudaFree(ids_dev));
     
     // Compute RoPE embeddings
     Tensor cos({seq_len, HEAD_DIM});
@@ -642,9 +679,9 @@ void LFM2Model::forward(const std::vector<int>& input_ids, Tensor& logits) {
     
     // LM head projection (only for last token in generation)
     Tensor last_hidden({batch, 1, HIDDEN_SIZE});
-    for (size_t i = 0; i < HIDDEN_SIZE; i++) {
-        last_hidden.at(0, 0, i) = normed_output.at(0, seq_len - 1, i);
-    }
+    const float* last_ptr = normed_output.data() + (seq_len - 1) * HIDDEN_SIZE;
+    CHECK_CUDA(cudaMemcpy(last_hidden.data(), last_ptr, HIDDEN_SIZE * sizeof(float),
+                          cudaMemcpyDeviceToDevice));
     
     Tensor last_hidden_flat = last_hidden.view({batch, HIDDEN_SIZE});
     logits = Tensor({batch, VOCAB_SIZE});

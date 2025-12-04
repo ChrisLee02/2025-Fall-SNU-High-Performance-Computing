@@ -33,6 +33,10 @@ public:
     MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file);
     void forward(const Tensor& x, Tensor& y);
     
+    const Tensor& w1() const { return w1_; }
+    const Tensor& w2() const { return w2_; }
+    const Tensor& w3() const { return w3_; }
+    
 private:
     Tensor w1_;  // up projection
     Tensor w3_;  // gate projection
@@ -43,15 +47,16 @@ private:
 class SparseMoeBlock {
 public:
     SparseMoeBlock(int layer_idx);
+    ~SparseMoeBlock();
     void forward(const Tensor& x, Tensor& y, Tensor& router_logits);
     
 private:
     Tensor gate_;  // router
     std::vector<MLP> experts_;
     Tensor expert_bias_;  // optional
-    
-    void route_tokens(const Tensor& router_logits, std::vector<int>& top_k_indices,
-                     std::vector<float>& top_k_weights);
+    float** w1_ptrs_ = nullptr;
+    float** w2_ptrs_ = nullptr;
+    float** w3_ptrs_ = nullptr;
 };
 
 // Multi-Head Attention

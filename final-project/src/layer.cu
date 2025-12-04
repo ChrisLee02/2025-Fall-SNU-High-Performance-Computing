@@ -4,6 +4,457 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <cfloat>
+#include <cuda_runtime.h>
+
+namespace {
+
+constexpr int BLOCK = 256;
+constexpr int TILE = 16;
+
+__global__ void add_kernel(const float* a, const float* b, float* c, size_t n) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) c[idx] = a[idx] + b[idx];
+}
+
+__global__ void add_scalar_kernel(const float* a, float b, float* c, size_t n) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) c[idx] = a[idx] + b;
+}
+
+__global__ void mul_kernel(const float* a, const float* b, float* c, size_t n) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) c[idx] = a[idx] * b[idx];
+}
+
+__global__ void mul_scalar_kernel(const float* a, float b, float* c, size_t n) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) c[idx] = a[idx] * b;
+}
+
+__global__ void sigmoid_kernel(const float* x, float* y, size_t n) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) y[idx] = 1.0f / (1.0f + expf(-x[idx]));
+}
+
+__global__ void silu_kernel(const float* x, float* y, size_t n) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        float v = x[idx];
+        y[idx] = v / (1.0f + expf(-v));
+    }
+}
+
+__global__ void matmul_kernel(const float* A, const float* B, float* C,
+                              int M, int N, int K) {
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE];
+
+    int row = blockIdx.y * TILE + threadIdx.y;
+    int col = blockIdx.x * TILE + threadIdx.x;
+    float sum = 0.0f;
+
+    for (int t = 0; t < (K + TILE - 1) / TILE; ++t) {
+        int a_col = t * TILE + threadIdx.x;
+        int b_row = t * TILE + threadIdx.y;
+
+        As[threadIdx.y][threadIdx.x] = (row < M && a_col < K) ? A[row * K + a_col] : 0.0f;
+        Bs[threadIdx.y][threadIdx.x] = (b_row < K && col < N) ? B[b_row * N + col] : 0.0f;
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < TILE; ++k) {
+            sum += As[threadIdx.y][k] * Bs[k][threadIdx.x];
+        }
+        __syncthreads();
+    }
+
+    if (row < M && col < N) {
+        C[row * N + col] = sum;
+    }
+}
+
+__global__ void matmul_transposed_kernel(const float* A, const float* B, float* C,
+                                         int M, int N, int K) {
+    __shared__ float As[TILE][TILE];
+    __shared__ float Bs[TILE][TILE];
+
+    int row = blockIdx.y * TILE + threadIdx.y;
+    int col = blockIdx.x * TILE + threadIdx.x;
+    float sum = 0.0f;
+
+    for (int t = 0; t < (K + TILE - 1) / TILE; ++t) {
+        int a_col = t * TILE + threadIdx.x;
+        int b_row = t * TILE + threadIdx.y;
+
+        As[threadIdx.y][threadIdx.x] = (row < M && a_col < K) ? A[row * K + a_col] : 0.0f;
+        // B is (N, K), but we multiply with its transpose
+        Bs[threadIdx.y][threadIdx.x] = (b_row < K && col < N) ? B[col * K + b_row] : 0.0f;
+        __syncthreads();
+
+        #pragma unroll
+        for (int k = 0; k < TILE; ++k) {
+            sum += As[threadIdx.y][k] * Bs[k][threadIdx.x];
+        }
+        __syncthreads();
+    }
+
+    if (row < M && col < N) {
+        C[row * N + col] = sum;
+    }
+}
+
+__global__ void softmax_kernel(const float* x, float* y, int inner_size) {
+    extern __shared__ float sh[];
+    float* maxbuf = sh;
+    float* sumbuf = sh + blockDim.x;
+
+    int row = blockIdx.x;
+    const float* row_ptr = x + row * inner_size;
+    float local_max = -FLT_MAX;
+    for (int j = threadIdx.x; j < inner_size; j += blockDim.x) {
+        local_max = fmaxf(local_max, row_ptr[j]);
+    }
+    maxbuf[threadIdx.x] = local_max;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            maxbuf[threadIdx.x] = fmaxf(maxbuf[threadIdx.x], maxbuf[threadIdx.x + stride]);
+        }
+        __syncthreads();
+    }
+    float row_max = maxbuf[0];
+
+    float local_sum = 0.0f;
+    for (int j = threadIdx.x; j < inner_size; j += blockDim.x) {
+        local_sum += expf(row_ptr[j] - row_max);
+    }
+    sumbuf[threadIdx.x] = local_sum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            sumbuf[threadIdx.x] += sumbuf[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    float row_sum = sumbuf[0] + 1e-9f;
+
+    for (int j = threadIdx.x; j < inner_size; j += blockDim.x) {
+        y[row * inner_size + j] = expf(row_ptr[j] - row_max) / row_sum;
+    }
+}
+
+__global__ void rms_norm_kernel(const float* x, const float* weight, float* y,
+                                size_t hidden_size, float eps, size_t outer) {
+    extern __shared__ float sh[];
+    (void)outer;
+    size_t row = blockIdx.x;
+    const float* row_ptr = x + row * hidden_size;
+    float* reduce = sh;
+
+    float sum = 0.0f;
+    for (size_t i = threadIdx.x; i < hidden_size; i += blockDim.x) {
+        float v = row_ptr[i];
+        sum += v * v;
+    }
+    reduce[threadIdx.x] = sum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < (size_t)stride) {
+            reduce[threadIdx.x] += reduce[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    float rms = rsqrtf(reduce[0] / hidden_size + eps);
+    for (size_t i = threadIdx.x; i < hidden_size; i += blockDim.x) {
+        y[row * hidden_size + i] = row_ptr[i] * rms * weight[i];
+    }
+}
+
+__global__ void rope_kernel(float* q, const float* cos, const float* sin,
+                            size_t batch, size_t heads, size_t seq, size_t head_dim) {
+    size_t half_dim = head_dim / 2;
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = batch * heads * seq * half_dim;
+    if (idx >= total) return;
+
+    size_t d = idx % half_dim;
+    size_t tmp = idx / half_dim;
+    size_t s = tmp % seq;
+    tmp /= seq;
+    size_t h = tmp % heads;
+    size_t b = tmp / heads;
+
+    size_t base = ((b * heads + h) * seq + s) * head_dim;
+    float q1 = q[base + d];
+    float q2 = q[base + d + half_dim];
+    q[base + d] = q1 * cos[s * head_dim + d] - q2 * sin[s * head_dim + d];
+    q[base + d + half_dim] = q2 * cos[s * head_dim + d + half_dim] + q1 * sin[s * head_dim + d + half_dim];
+}
+
+__global__ void rope_table_kernel(size_t head_dim, size_t max_seq_len, float theta,
+                                  float* cos, float* sin, const float* inv_freq) {
+    size_t half_dim = head_dim / 2;
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = max_seq_len * half_dim;
+    if (idx >= total) return;
+    size_t d = idx % half_dim;
+    size_t pos = idx / half_dim;
+    float angle = pos * inv_freq[d];
+    float c = cosf(angle);
+    float s = sinf(angle);
+    size_t base = pos * head_dim;
+    cos[base + d] = c;
+    cos[base + d + half_dim] = c;
+    sin[base + d] = s;
+    sin[base + d + half_dim] = s;
+}
+
+__global__ void repeat_kv_kernel(const float* x, float* y, size_t batch, size_t heads,
+                                 size_t n_rep, size_t seq, size_t head_dim) {
+    size_t total = batch * heads * n_rep * seq * head_dim;
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    size_t d = idx % head_dim;
+    size_t tmp = idx / head_dim;
+    size_t s = tmp % seq;
+    tmp /= seq;
+    size_t rep = tmp % n_rep;
+    tmp /= n_rep;
+    size_t h = tmp % heads;
+    size_t b = tmp / heads;
+    size_t out_h = h * n_rep + rep;
+    size_t in_idx = ((b * heads + h) * seq + s) * head_dim + d;
+    size_t out_idx = ((b * heads * n_rep + out_h) * seq + s) * head_dim + d;
+    y[out_idx] = x[in_idx];
+}
+
+__global__ void conv1d_kernel(const float* x, const float* weight, const float* bias,
+                              float* y, size_t batch, size_t channels,
+                              size_t seq_len, size_t kernel_size) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = batch * channels * seq_len;
+    if (idx >= total) return;
+    size_t s = idx % seq_len;
+    size_t tmp = idx / seq_len;
+    size_t c = tmp % channels;
+    size_t b = tmp / channels;
+    float sum = 0.0f;
+    for (size_t k = 0; k < kernel_size; ++k) {
+        int input_pos = static_cast<int>(s) - (static_cast<int>(kernel_size) - 1) + static_cast<int>(k);
+        if (input_pos >= 0) {
+            size_t in_idx = (b * channels + c) * seq_len + input_pos;
+            sum += x[in_idx] * weight[c * kernel_size + k];
+        }
+    }
+    if (bias) sum += bias[c];
+    y[idx] = sum;
+}
+
+__global__ void transpose3d_kernel(const float* src, float* dst,
+                                   size_t dim0, size_t dim1, size_t dim2) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = dim0 * dim1 * dim2;
+    if (idx >= total) return;
+    size_t i = idx / (dim1 * dim2);
+    size_t rem = idx % (dim1 * dim2);
+    size_t j = rem / dim2;
+    size_t k = rem % dim2;
+    dst[(i * dim2 + k) * dim1 + j] = src[idx];
+}
+
+__global__ void transpose4d_12_kernel(const float* src, float* dst,
+                                      size_t b, size_t s, size_t h, size_t d) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = b * s * h * d;
+    if (idx >= total) return;
+    size_t dim3 = d;
+    size_t dim2 = h;
+    size_t dim1 = s;
+
+    size_t tmp = idx;
+    size_t d_idx = tmp % dim3;
+    tmp /= dim3;
+    size_t h_idx = tmp % dim2;
+    tmp /= dim2;
+    size_t s_idx = tmp % dim1;
+    size_t b_idx = tmp / dim1;
+
+    size_t out_idx = ((b_idx * dim2 + h_idx) * dim1 + s_idx) * dim3 + d_idx;
+    dst[out_idx] = src[idx];
+}
+
+__global__ void add_bias_kernel(float* data, const float* bias, size_t rows, size_t cols) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = rows * cols;
+    if (idx >= total) return;
+    size_t col = idx % cols;
+    data[idx] += bias[col];
+}
+
+// MoE helpers (adapted from tests)
+__device__ inline float sigmoidf_device(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__global__ void route_topk_kernel(const float* router_logits,
+                                  const float* expert_bias,
+                                  int* topk_idx,
+                                  float* topk_weight,
+                                  int num_tokens,
+                                  int num_experts,
+                                  int num_experts_per_tok,
+                                  bool use_bias,
+                                  bool norm_topk,
+                                  float scaling) {
+    int t = blockIdx.x;
+    if (t >= num_tokens || threadIdx.x > 0) return;
+    float weights[64];
+    float scores[64];
+    for (int e = 0; e < num_experts; ++e) {
+        float logit = router_logits[t * num_experts + e];
+        float w = sigmoidf_device(logit);
+        weights[e] = w;
+        scores[e] = use_bias ? (w + (expert_bias ? expert_bias[e] : 0.0f)) : w;
+    }
+    float selected[8];
+    for (int k = 0; k < num_experts_per_tok; ++k) {
+        int best = -1;
+        float best_score = -1e20f;
+        for (int e = 0; e < num_experts; ++e) {
+            if (scores[e] > best_score) {
+                best_score = scores[e];
+                best = e;
+            }
+        }
+        topk_idx[t * num_experts_per_tok + k] = best;
+        selected[k] = weights[best];
+        scores[best] = -1e20f;
+    }
+    if (norm_topk) {
+        float sum = 0.0f;
+        for (int k = 0; k < num_experts_per_tok; ++k) sum += selected[k];
+        if (sum > 1e-6f) {
+            for (int k = 0; k < num_experts_per_tok; ++k) selected[k] /= sum;
+        }
+    }
+    for (int k = 0; k < num_experts_per_tok; ++k) {
+        topk_weight[t * num_experts_per_tok + k] = selected[k] * scaling;
+    }
+}
+
+__global__ void compute_w1_w3_kernel(const float* x,
+                                     float** w1_ptrs,
+                                     float** w3_ptrs,
+                                     const int* topk_idx,
+                                     float* w1_out,
+                                     float* w3_out,
+                                     int hidden_size,
+                                     int expert_hidden_size,
+                                     int num_experts_per_tok) {
+    int tok_k = blockIdx.x;
+    int token = tok_k / num_experts_per_tok;
+    int k = tok_k % num_experts_per_tok;
+    int expert = topk_idx[token * num_experts_per_tok + k];
+    const float* x_ptr = x + token * hidden_size;
+
+    for (int d = threadIdx.x; d < expert_hidden_size; d += blockDim.x) {
+        const float* w1 = w1_ptrs[expert] + d * hidden_size;
+        const float* w3 = w3_ptrs[expert] + d * hidden_size;
+        float s1 = 0.0f, s3 = 0.0f;
+        for (int h = 0; h < hidden_size; ++h) {
+            float xv = x_ptr[h];
+            s1 += w1[h] * xv;
+            s3 += w3[h] * xv;
+        }
+        int base = tok_k * expert_hidden_size + d;
+        w1_out[base] = s1;
+        w3_out[base] = s3;
+    }
+}
+
+__global__ void gate_kernel(const float* w1_out,
+                            const float* w3_out,
+                            float* gate_out,
+                            int total) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    float v1 = w1_out[idx];
+    float v3 = w3_out[idx];
+    gate_out[idx] = (v1 / (1.0f + expf(-v1))) * v3;
+}
+
+__global__ void finalize_output_kernel(const float* x,
+                                       float** w2_ptrs,
+                                       const int* topk_idx,
+                                       const float* topk_weight,
+                                       const float* gate_out,
+                                       float* output,
+                                       int hidden_size,
+                                       int expert_hidden_size,
+                                       int num_experts_per_tok) {
+    int token = blockIdx.x;
+    for (int h = threadIdx.x; h < hidden_size; h += blockDim.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < num_experts_per_tok; ++k) {
+            int expert = topk_idx[token * num_experts_per_tok + k];
+            float weight = topk_weight[token * num_experts_per_tok + k];
+            const float* w2 = w2_ptrs[expert] + h * expert_hidden_size;
+            const float* gate = gate_out + (token * num_experts_per_tok + k) * expert_hidden_size;
+            float sum = 0.0f;
+            for (int d = 0; d < expert_hidden_size; ++d) {
+                sum += w2[d] * gate[d];
+            }
+            acc += weight * sum;
+        }
+        output[token * hidden_size + h] = acc;
+    }
+}
+
+__global__ void attention_scores_kernel(const float* q,
+                                        const float* k,
+                                        float* scores,
+                                        size_t batch, size_t heads,
+                                        size_t seq, size_t head_dim,
+                                        float scale) {
+    int j = blockIdx.x * blockDim.x + threadIdx.x;
+    int i = blockIdx.y * blockDim.y + threadIdx.y;
+    int bh = blockIdx.z;
+    if (i >= seq || j >= seq) return;
+    size_t b = bh / heads;
+    size_t h = bh % heads;
+    const float* q_ptr = q + ((b * heads + h) * seq + i) * head_dim;
+    const float* k_ptr = k + ((b * heads + h) * seq + j) * head_dim;
+    float sum = 0.0f;
+    for (size_t d = 0; d < head_dim; ++d) {
+        sum += q_ptr[d] * k_ptr[d];
+    }
+    scores[((bh * seq) + i) * seq + j] = (j > i) ? -INFINITY : sum * scale;
+}
+
+__global__ void attn_weighted_value_kernel(const float* attn,
+                                           const float* v,
+                                           float* out,
+                                           size_t batch, size_t heads,
+                                           size_t seq, size_t head_dim) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total = batch * heads * seq * head_dim;
+    if (idx >= total) return;
+    size_t d = idx % head_dim;
+    size_t tmp = idx / head_dim;
+    size_t s = tmp % seq;
+    tmp /= seq;
+    size_t h = tmp % heads;
+    size_t b = tmp / heads;
+    float acc = 0.0f;
+    const float* attn_row = attn + ((b * heads + h) * seq + s) * seq;
+    for (size_t j = 0; j < seq; ++j) {
+        acc += attn_row[j] * v[((b * heads + h) * seq + j) * head_dim + d];
+    }
+    out[idx] = acc;
+}
+
+} // namespace
 
 // ============================================================================
 // Tensor Operations - Basic operations on tensors
@@ -18,16 +469,11 @@ void matmul(const Tensor& a, const Tensor& b, Tensor& c) {
     size_t k = a.size(1);
     size_t n = b.size(1);
     
-    #pragma omp parallel for collapse(2)
-    for (size_t i = 0; i < m; i++) {
-        for (size_t j = 0; j < n; j++) {
-            float sum = 0.0f;
-            for (size_t p = 0; p < k; p++) {
-                sum += a.at(i, p) * b.at(p, j);
-            }
-            c.at(i, j) = sum;
-        }
-    }
+    dim3 block(TILE, TILE);
+    dim3 grid((n + TILE - 1) / TILE, (m + TILE - 1) / TILE);
+    matmul_kernel<<<grid, block>>>(a.data(), b.data(), c.data(),
+                                   static_cast<int>(m), static_cast<int>(n), static_cast<int>(k));
+    CHECK_CUDA(cudaGetLastError());
 }
 
 void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
@@ -36,63 +482,59 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c) {
     size_t k = a.size(1);
     size_t n = b.size(0);
     
-    #pragma omp parallel for collapse(2)
-    for (size_t i = 0; i < m; i++) {
-        for (size_t j = 0; j < n; j++) {
-            float sum = 0.0f;
-            for (size_t p = 0; p < k; p++) {
-                sum += a.at(i, p) * b.at(j, p);
-            }
-            c.at(i, j) = sum;
-        }
-    }
+    dim3 block(TILE, TILE);
+    dim3 grid((n + TILE - 1) / TILE, (m + TILE - 1) / TILE);
+    matmul_transposed_kernel<<<grid, block>>>(a.data(), b.data(), c.data(),
+                                              static_cast<int>(m), static_cast<int>(n), static_cast<int>(k));
+    CHECK_CUDA(cudaGetLastError());
 }
 
 // Element-wise operations
 void add(const Tensor& a, const Tensor& b, Tensor& c) {
-    #pragma omp parallel for
-    for (size_t i = 0; i < a.size(); i++) {
-        c[i] = a[i] + b[i];
-    }
+    size_t n = a.size();
+    int blocks = (n + BLOCK - 1) / BLOCK;
+    add_kernel<<<blocks, BLOCK>>>(a.data(), b.data(), c.data(), n);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 void add_scalar(const Tensor& a, float b, Tensor& c) {
-    #pragma omp parallel for
-    for (size_t i = 0; i < a.size(); i++) {
-        c[i] = a[i] + b;
-    }
+    size_t n = a.size();
+    int blocks = (n + BLOCK - 1) / BLOCK;
+    add_scalar_kernel<<<blocks, BLOCK>>>(a.data(), b, c.data(), n);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 void mul(const Tensor& a, const Tensor& b, Tensor& c) {
-    #pragma omp parallel for
-    for (size_t i = 0; i < a.size(); i++) {
-        c[i] = a[i] * b[i];
-    }
+    size_t n = a.size();
+    int blocks = (n + BLOCK - 1) / BLOCK;
+    mul_kernel<<<blocks, BLOCK>>>(a.data(), b.data(), c.data(), n);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 void mul_scalar(const Tensor& a, float b, Tensor& c) {
-    #pragma omp parallel for
-    for (size_t i = 0; i < a.size(); i++) {
-        c[i] = a[i] * b;
-    }
+    size_t n = a.size();
+    int blocks = (n + BLOCK - 1) / BLOCK;
+    mul_scalar_kernel<<<blocks, BLOCK>>>(a.data(), b, c.data(), n);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 // Activation functions
 void sigmoid(const Tensor& x, Tensor& y) {
-    #pragma omp parallel for
-    for (size_t i = 0; i < x.size(); i++) {
-        y[i] = 1.0f / (1.0f + std::exp(-x[i]));
-    }
+    size_t n = x.size();
+    int blocks = (n + BLOCK - 1) / BLOCK;
+    sigmoid_kernel<<<blocks, BLOCK>>>(x.data(), y.data(), n);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 void silu(const Tensor& x, Tensor& y) {
-    #pragma omp parallel for
-    for (size_t i = 0; i < x.size(); i++) {
-        y[i] = x[i] / (1.0f + std::exp(-x[i]));
-    }
+    size_t n = x.size();
+    int blocks = (n + BLOCK - 1) / BLOCK;
+    silu_kernel<<<blocks, BLOCK>>>(x.data(), y.data(), n);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 void softmax(const Tensor& x, Tensor& y, int dim) {
+    (void)dim;
     // For simplicity, assume dim=-1 (last dimension)
     size_t outer_size = 1;
     for (size_t i = 0; i < x.ndim() - 1; i++) {
@@ -100,26 +542,11 @@ void softmax(const Tensor& x, Tensor& y, int dim) {
     }
     size_t inner_size = x.size(-1);
     
-    #pragma omp parallel for
-    for (size_t i = 0; i < outer_size; i++) {
-        // Find max for numerical stability
-        float max_val = x[i * inner_size];
-        for (size_t j = 1; j < inner_size; j++) {
-            max_val = std::max(max_val, x[i * inner_size + j]);
-        }
-        
-        // Compute exp and sum
-        float sum = 0.0f;
-        for (size_t j = 0; j < inner_size; j++) {
-            y[i * inner_size + j] = std::exp(x[i * inner_size + j] - max_val);
-            sum += y[i * inner_size + j];
-        }
-        
-        // Normalize
-        for (size_t j = 0; j < inner_size; j++) {
-            y[i * inner_size + j] /= sum;
-        }
-    }
+    dim3 blocks(outer_size);
+    dim3 threads(std::min<size_t>(inner_size, 256));
+    size_t shmem = threads.x * 2 * sizeof(float);
+    softmax_kernel<<<blocks, threads, shmem>>>(x.data(), y.data(), inner_size);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 // Normalization
@@ -129,44 +556,30 @@ void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y) {
         outer_size *= x.size(i);
     }
     size_t hidden_size = x.size(-1);
-    
-    #pragma omp parallel for
-    for (size_t i = 0; i < outer_size; i++) {
-        // Compute RMS
-        float sum_sq = 0.0f;
-        for (size_t j = 0; j < hidden_size; j++) {
-            float val = x[i * hidden_size + j];
-            sum_sq += val * val;
-        }
-        float rms = std::sqrt(sum_sq / hidden_size + eps);
-        
-        // Normalize and scale
-        for (size_t j = 0; j < hidden_size; j++) {
-            y[i * hidden_size + j] = (x[i * hidden_size + j] / rms) * weight[j];
-        }
-    }
+    dim3 blocks(outer_size);
+    dim3 threads(std::min<size_t>(hidden_size, 256));
+    size_t shmem = threads.x * sizeof(float);
+    rms_norm_kernel<<<blocks, threads, shmem>>>(x.data(), weight.data(), y.data(),
+                                               hidden_size, eps, outer_size);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 // RoPE operations
 void compute_rope_embeddings(size_t head_dim, size_t max_seq_len, float theta,
                              Tensor& cos, Tensor& sin) {
-    // Compute frequency bands
-    std::vector<float> inv_freq(head_dim / 2);
+    std::vector<float> inv_freq_host(head_dim / 2);
     for (size_t i = 0; i < head_dim / 2; i++) {
-        inv_freq[i] = 1.0f / std::pow(theta, (float)(2 * i) / head_dim);
+        inv_freq_host[i] = 1.0f / std::pow(theta, (float)(2 * i) / head_dim);
     }
-    
-    // Compute cos and sin for each position
-    #pragma omp parallel for
-    for (size_t pos = 0; pos < max_seq_len; pos++) {
-        for (size_t i = 0; i < head_dim / 2; i++) {
-            float angle = pos * inv_freq[i];
-            cos.at(pos, i) = std::cos(angle);
-            cos.at(pos, i + head_dim / 2) = std::cos(angle);
-            sin.at(pos, i) = std::sin(angle);
-            sin.at(pos, i + head_dim / 2) = std::sin(angle);
-        }
-    }
+    float* inv_freq_dev = nullptr;
+    CHECK_CUDA(cudaMallocManaged(&inv_freq_dev, inv_freq_host.size() * sizeof(float)));
+    std::memcpy(inv_freq_dev, inv_freq_host.data(), inv_freq_host.size() * sizeof(float));
+    int threads = 256;
+    int blocks = (max_seq_len * (head_dim / 2) + threads - 1) / threads;
+    rope_table_kernel<<<blocks, threads>>>(head_dim, max_seq_len, theta,
+                                           cos.data(), sin.data(), inv_freq_dev);
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(cudaFree(inv_freq_dev));
 }
 
 void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor& sin) {
@@ -182,47 +595,23 @@ void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor&
     size_t num_kv_heads = k.size(1);
     size_t seq_len = q.size(2);
     size_t head_dim = q.size(3);
-    size_t half_dim = head_dim / 2;
-    
-    // Rotate q
-    #pragma omp parallel for collapse(4)
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t h = 0; h < num_q_heads; h++) {
-            for (size_t s = 0; s < seq_len; s++) {
-                for (size_t d = 0; d < half_dim; d++) {
-                    float q1 = q.at(b, h, s, d);                  // first half
-                    float q2 = q.at(b, h, s, d + half_dim);       // second half
-                    
-                    // q_rotated = q * cos + rotate_half(q) * sin
-                    // rotate_half(q) = [-q2, q1]
-                    q.at(b, h, s, d) = q1 * cos.at(s, d) + (-q2) * sin.at(s, d);
-                    q.at(b, h, s, d + half_dim) = q2 * cos.at(s, d + half_dim) + q1 * sin.at(s, d + half_dim);
-                }
-            }
-        }
-    }
-    
-    // Rotate k (separate loop with correct num_kv_heads)
-    #pragma omp parallel for collapse(4)
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t h = 0; h < num_kv_heads; h++) {
-            for (size_t s = 0; s < seq_len; s++) {
-                for (size_t d = 0; d < half_dim; d++) {
-                    float k1 = k.at(b, h, s, d);
-                    float k2 = k.at(b, h, s, d + half_dim);
-                    
-                    k.at(b, h, s, d) = k1 * cos.at(s, d) + (-k2) * sin.at(s, d);
-                    k.at(b, h, s, d + half_dim) = k2 * cos.at(s, d + half_dim) + k1 * sin.at(s, d + half_dim);
-                }
-            }
-        }
-    }
+    size_t total_q = batch * num_q_heads * seq_len * head_dim / 2;
+    size_t total_k = batch * num_kv_heads * seq_len * head_dim / 2;
+    int threads = 256;
+    int blocks_q = (total_q + threads - 1) / threads;
+    int blocks_k = (total_k + threads - 1) / threads;
+    rope_kernel<<<blocks_q, threads>>>(q.data(), cos.data(), sin.data(),
+                                       batch, num_q_heads, seq_len, head_dim);
+    rope_kernel<<<blocks_k, threads>>>(k.data(), cos.data(), sin.data(),
+                                       batch, num_kv_heads, seq_len, head_dim);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 // Grouped Query Attention operations
 void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y) {
     if (n_rep == 1) {
-        std::memcpy(y.data(), x.data(), x.size() * sizeof(float));
+        CHECK_CUDA(cudaMemcpy(y.data(), x.data(), x.size() * sizeof(float),
+                              cudaMemcpyDeviceToDevice));
         return;
     }
     
@@ -232,20 +621,12 @@ void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y) {
     size_t num_kv_heads = x.size(1);
     size_t seq_len = x.size(2);
     size_t head_dim = x.size(3);
-    
-    #pragma omp parallel for collapse(4)
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t h = 0; h < num_kv_heads; h++) {
-            for (size_t r = 0; r < n_rep; r++) {
-                for (size_t s = 0; s < seq_len; s++) {
-                    size_t out_h = h * n_rep + r;
-                    for (size_t d = 0; d < head_dim; d++) {
-                        y.at(b, out_h, s, d) = x.at(b, h, s, d);
-                    }
-                }
-            }
-        }
-    }
+    size_t total = batch * num_kv_heads * n_rep * seq_len * head_dim;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    repeat_kv_kernel<<<blocks, threads>>>(x.data(), y.data(), batch, num_kv_heads,
+                                          n_rep, seq_len, head_dim);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 // Convolution operations
@@ -260,34 +641,37 @@ void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias, Te
     size_t seq_len = x.size(2);
     size_t kernel_size = weight.size(2);
     
-    // Allocate y if needed
     if (y.size() == 0) {
         y = Tensor({batch, channels, seq_len});
     }
-    y.zero();
-    
-    #pragma omp parallel for collapse(3)
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t c = 0; c < channels; c++) {
-            for (size_t s = 0; s < seq_len; s++) {
-                float sum = 0.0f;
-                // PyTorch Conv1d with padding=kernel_size-1:
-                // At output position s, uses input positions [s-(kernel_size-1), ..., s]
-                // kernel[0] multiplies input[s-(kernel_size-1)] (oldest)
-                // kernel[kernel_size-1] multiplies input[s] (current)
-                for (size_t k = 0; k < kernel_size; k++) {
-                    int input_pos = (int)s - ((int)kernel_size - 1) + (int)k;
-                    if (input_pos >= 0) {
-                        sum += x.at(b, c, input_pos) * weight.at(c, 0, k);
-                    }
-                }
-                if (bias != nullptr) {
-                    sum += (*bias)[c];
-                }
-                y.at(b, c, s) = sum;
-            }
-        }
-    }
+    size_t total = batch * channels * seq_len;
+    int threads = 256;
+    int blocks = (total + threads - 1) / threads;
+    const float* bias_ptr = (bias && bias->size() > 0) ? bias->data() : nullptr;
+    conv1d_kernel<<<blocks, threads>>>(x.data(), weight.data(), bias_ptr, y.data(),
+                                       batch, channels, seq_len, kernel_size);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+void transpose_bsh_to_bhs(const Tensor& src, Tensor& dst) {
+    size_t b = src.size(0);
+    size_t s = src.size(1);
+    size_t h = src.size(2);
+    size_t total = b * s * h;
+    int blocks = (total + BLOCK - 1) / BLOCK;
+    transpose3d_kernel<<<blocks, BLOCK>>>(src.data(), dst.data(), b, s, h);
+    CHECK_CUDA(cudaGetLastError());
+}
+
+void transpose_bshd_to_bhsd(const Tensor& src, Tensor& dst) {
+    size_t b = src.size(0);
+    size_t s = src.size(1);
+    size_t h = src.size(2);
+    size_t d = src.size(3);
+    size_t total = b * s * h * d;
+    int blocks = (total + BLOCK - 1) / BLOCK;
+    transpose4d_12_kernel<<<blocks, BLOCK>>>(src.data(), dst.data(), b, s, h, d);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 } // namespace tensor_ops
@@ -316,12 +700,7 @@ RotaryEmbedding::RotaryEmbedding() : max_seq_len_(MAX_POSITION_EMBEDDINGS) {
 void RotaryEmbedding::forward(size_t seq_len, Tensor& cos, Tensor& sin) {
     // Return cached values for the given sequence length
     // cos, sin should be: (seq_len, head_dim)
-    #pragma omp parallel for collapse(2)
-    for (size_t i = 0; i < seq_len; i++) {
-        for (size_t j = 0; j < HEAD_DIM; j++) {
-            cos.at(i, j) = cos_cached_.at(i, j);
-            sin.at(i, j) = sin_cached_.at(i, j);
-        }
-    }
+    size_t bytes = seq_len * HEAD_DIM * sizeof(float);
+    CHECK_CUDA(cudaMemcpy(cos.data(), cos_cached_.data(), bytes, cudaMemcpyDeviceToDevice));
+    CHECK_CUDA(cudaMemcpy(sin.data(), sin_cached_.data(), bytes, cudaMemcpyDeviceToDevice));
 }
-

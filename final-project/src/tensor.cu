@@ -5,6 +5,7 @@
 #include <iostream>
 #include <algorithm>
 #include <numeric>
+#include <cuda_runtime.h>
 #include "model_loader.h"
 
 // Global model loader is declared in model.h
@@ -12,6 +13,20 @@ extern std::unique_ptr<ModelLoader> g_model_loader;
 
 // Tensor class implementation - structure and data management only
 // All tensor operations are implemented in layer.cu
+
+namespace {
+
+__global__ void fill_kernel(float* data, float value, size_t n) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) data[idx] = value;
+}
+
+__global__ void copy_kernel(const float* src, float* dst, size_t n) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) dst[idx] = src[idx];
+}
+
+} // namespace
 
 // Tensor constructors and destructors
 Tensor::Tensor() : size_(0), data_(nullptr), owns_data_(false) {}
@@ -27,7 +42,7 @@ Tensor::Tensor(const std::vector<size_t>& shape, float* data, bool copy)
     size_ = compute_size();
     if (copy) {
         allocate();
-        std::memcpy(data_, data, size_ * sizeof(float));
+        CHECK_CUDA(cudaMemcpy(data_, data, size_ * sizeof(float), cudaMemcpyDeviceToDevice));
     } else {
         data_ = data;
     }
@@ -42,7 +57,7 @@ Tensor::Tensor(const Tensor& other)
     : shape_(other.shape_), size_(other.size_), owns_data_(true) {
     if (other.size_ > 0) {
         allocate();
-        std::memcpy(data_, other.data_, size_ * sizeof(float));
+        CHECK_CUDA(cudaMemcpy(data_, other.data_, size_ * sizeof(float), cudaMemcpyDeviceToDevice));
     }
 }
 
@@ -55,7 +70,7 @@ Tensor& Tensor::operator=(const Tensor& other) {
         owns_data_ = true;
         if (other.size_ > 0) {
             allocate();
-            std::memcpy(data_, other.data_, size_ * sizeof(float));
+            CHECK_CUDA(cudaMemcpy(data_, other.data_, size_ * sizeof(float), cudaMemcpyDeviceToDevice));
         }
     }
     return *this;
@@ -88,13 +103,16 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
 
 void Tensor::allocate() {
     if (size_ > 0) {
-        data_ = new float[size_];
+        CHECK_CUDA(cudaMallocManaged(&data_, size_ * sizeof(float)));
+        int dev = 0;
+        CHECK_CUDA(cudaGetDevice(&dev));
+        CHECK_CUDA(cudaMemPrefetchAsync(data_, size_ * sizeof(float), dev, 0));
     }
 }
 
 void Tensor::deallocate() {
     if (owns_data_ && data_ != nullptr) {
-        delete[] data_;
+        CHECK_CUDA(cudaFree(data_));
         data_ = nullptr;
     }
 }
@@ -210,7 +228,10 @@ Tensor Tensor::load_from_file(const std::string& filename, ModelLoader* loader) 
     Tensor tensor(shape);
     
     // Read data
-    file.read(reinterpret_cast<char*>(tensor.data()), tensor.size() * sizeof(float));
+    std::vector<float> host_buf(tensor.size());
+    file.read(reinterpret_cast<char*>(host_buf.data()), tensor.size() * sizeof(float));
+    CHECK_CUDA(cudaMemcpy(tensor.data(), host_buf.data(), tensor.size() * sizeof(float),
+                          cudaMemcpyHostToDevice));
     
     file.close();
     return tensor;
@@ -233,7 +254,9 @@ void Tensor::save_to_file(const std::string& filename) const {
     }
     
     // Write data
-    file.write(reinterpret_cast<const char*>(data_), size_ * sizeof(float));
+    std::vector<float> host_buf(size_);
+    CHECK_CUDA(cudaMemcpy(host_buf.data(), data_, size_ * sizeof(float), cudaMemcpyDeviceToHost));
+    file.write(reinterpret_cast<const char*>(host_buf.data()), size_ * sizeof(float));
     
     file.close();
 }
@@ -244,18 +267,24 @@ Tensor Tensor::copy() const {
 }
 
 void Tensor::fill(float value) {
-    std::fill(data_, data_ + size_, value);
+    if (size_ == 0) return;
+    const int threads = 256;
+    int blocks = (size_ + threads - 1) / threads;
+    fill_kernel<<<blocks, threads>>>(data_, value, size_);
+    CHECK_CUDA(cudaGetLastError());
 }
 
 void Tensor::zero() {
     if (data_ != nullptr && size_ > 0) {
-        std::memset(data_, 0, size_ * sizeof(float));
+        CHECK_CUDA(cudaMemset(data_, 0, size_ * sizeof(float)));
     }
 }
 
 void Tensor::ones() {
     if (data_ != nullptr && size_ > 0) {
-        std::fill(data_, data_ + size_, 1.0f);
+        const int threads = 256;
+        int blocks = (size_ + threads - 1) / threads;
+        fill_kernel<<<blocks, threads>>>(data_, 1.0f, size_);
+        CHECK_CUDA(cudaGetLastError());
     }
 }
-
