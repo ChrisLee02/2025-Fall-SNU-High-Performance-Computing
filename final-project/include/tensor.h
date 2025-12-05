@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <cstdio>
 #include <cuda_runtime.h>
 
 /* Macro for checking CUDA errors */
@@ -25,8 +26,8 @@ class Tensor {
 public:
     // Constructors
     Tensor();
-    Tensor(const std::vector<size_t>& shape);
-    Tensor(const std::vector<size_t>& shape, float* data, bool copy = true);
+    Tensor(const std::vector<size_t>& shape, int device_id = 0);
+    Tensor(const std::vector<size_t>& shape, float* data, bool copy = true, int device_id = 0);
     ~Tensor();
     
     // Copy constructor and assignment
@@ -42,6 +43,7 @@ public:
     const std::vector<size_t>& shape() const { return shape_; }
     size_t size() const { return size_; }
     size_t size(int dim) const;
+    int device_id() const { return device_id_; }
     
     // Data access
     float* data() { return data_; }
@@ -65,7 +67,7 @@ public:
     Tensor view(const std::vector<size_t>& new_shape) const;
     
     // IO operations
-    static Tensor load_from_file(const std::string& filename, ModelLoader* loader = nullptr);
+    static Tensor load_from_file(const std::string& filename, int device_id = 0, ModelLoader* loader = nullptr);
     void save_to_file(const std::string& filename) const;
     
     // Tensor operations
@@ -77,12 +79,16 @@ public:
     void fill(float value);
     void zero();
     void ones();
+    
+    // Device transfer
+    Tensor to(int new_device_id, cudaStream_t stream = 0) const;
 
 private:
     std::vector<size_t> shape_;
     size_t size_;
     float* data_;
     bool owns_data_;
+    int device_id_;
     
     void allocate();
     void deallocate();
@@ -90,39 +96,41 @@ private:
     size_t compute_stride(int dim) const;
 };
 
+void tensor_copy_peer(Tensor& dst, const Tensor& src, cudaStream_t stream = 0);
+
 // Tensor operations
 namespace tensor_ops {
     // Matrix operations
-    void matmul(const Tensor& a, const Tensor& b, Tensor& c);
-    void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c); // c = a @ b^T
+    void matmul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0);
+    void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0); // c = a @ b^T
     
     // Element-wise operations
-    void add(const Tensor& a, const Tensor& b, Tensor& c);
-    void add_scalar(const Tensor& a, float b, Tensor& c);
-    void mul(const Tensor& a, const Tensor& b, Tensor& c);
-    void mul_scalar(const Tensor& a, float b, Tensor& c);
+    void add(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0);
+    void add_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream = 0);
+    void mul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0);
+    void mul_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream = 0);
     
     // Activation functions
-    void silu(const Tensor& x, Tensor& y); // SiLU(x) = x * sigmoid(x)
-    void sigmoid(const Tensor& x, Tensor& y);
-    void softmax(const Tensor& x, Tensor& y, int dim);
+    void silu(const Tensor& x, Tensor& y, cudaStream_t stream = 0); // SiLU(x) = x * sigmoid(x)
+    void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream = 0);
+    void softmax(const Tensor& x, Tensor& y, int dim, cudaStream_t stream = 0);
     
     // Normalization
-    void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y);
+    void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y, cudaStream_t stream = 0);
     
     // RoPE (Rotary Position Embedding)
-    void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor& sin);
+    void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor& sin, cudaStream_t stream = 0);
     void compute_rope_embeddings(size_t head_dim, size_t max_seq_len, float theta, 
-                                 Tensor& cos, Tensor& sin);
+                                 Tensor& cos, Tensor& sin, cudaStream_t stream = 0);
     
     // Layout helpers
-    void transpose_bsh_to_bhs(const Tensor& src, Tensor& dst);
-    void transpose_bshd_to_bhsd(const Tensor& src, Tensor& dst);
+    void transpose_bsh_to_bhs(const Tensor& src, Tensor& dst, cudaStream_t stream = 0);
+    void transpose_bshd_to_bhsd(const Tensor& src, Tensor& dst, cudaStream_t stream = 0);
     
     // Repeat KV for GQA (Grouped Query Attention)
-    void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y);
+    void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y, cudaStream_t stream = 0);
     
     // Convolution
     void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias,
-                       Tensor& y);
+                       Tensor& y, cudaStream_t stream = 0);
 }

@@ -1,6 +1,8 @@
 #include "model_loader.h"
 #include <stdexcept>
 #include <iostream>
+#include <vector>
+#include <cuda_runtime.h>
 
 ModelLoader::ModelLoader(const std::string& model_file) : model_file_(model_file) {
     load_index();
@@ -55,7 +57,7 @@ void ModelLoader::load_index() {
     std::cout << "  Index loaded successfully" << std::endl;
 }
 
-Tensor ModelLoader::load_tensor(const std::string& name) {
+Tensor ModelLoader::load_tensor(const std::string& name, int device_id) {
     auto it = index_.find(name);
     if (it == index_.end()) {
         throw std::runtime_error("Tensor not found: " + name);
@@ -64,7 +66,7 @@ Tensor ModelLoader::load_tensor(const std::string& name) {
     const TensorInfo& info = it->second;
     
     // Create tensor with shape
-    Tensor tensor(info.shape);
+    Tensor tensor(info.shape, device_id);
     
     // Open file and seek to tensor data
     std::ifstream file(model_file_, std::ios::binary);
@@ -73,9 +75,15 @@ Tensor ModelLoader::load_tensor(const std::string& name) {
     }
     
     file.seekg(info.offset);
-    file.read(reinterpret_cast<char*>(tensor.data()), info.size);
+    std::vector<float> host_buf(info.size / sizeof(float));
+    file.read(reinterpret_cast<char*>(host_buf.data()), info.size);
     
     file.close();
+    
+    CHECK_CUDA(cudaSetDevice(device_id));
+    CHECK_CUDA(cudaMemcpyAsync(tensor.data(), host_buf.data(), info.size,
+                               cudaMemcpyHostToDevice, 0));
+    CHECK_CUDA(cudaStreamSynchronize(0));
     
     return tensor;
 }

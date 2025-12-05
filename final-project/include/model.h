@@ -7,6 +7,7 @@
 #include <vector>
 #include <memory>
 #include <string>
+#include <array>
 
 // Global model loader (defined in model.cu)
 extern std::unique_ptr<ModelLoader> g_model_loader;
@@ -14,13 +15,19 @@ extern std::unique_ptr<ModelLoader> g_model_loader;
 class LFM2Model {
 public:
     LFM2Model(const std::string& model_file);
+    ~LFM2Model();
     
     // Forward pass
     void forward(const std::vector<int>& input_ids, Tensor& logits);
     
 private:
-    std::unique_ptr<ModelLoader> loader_;
-    
+    static constexpr int kNumStages = 4;
+    static constexpr int kLayersPerStage = NUM_HIDDEN_LAYERS / kNumStages;
+
+    std::array<int, kNumStages> stage_devices_;
+    std::array<cudaStream_t, kNumStages> stage_streams_{};
+    std::array<cudaEvent_t, kNumStages> stage_events_{};
+
     // Embeddings
     Tensor embed_tokens_;
     
@@ -34,10 +41,12 @@ private:
     Tensor lm_head_;
     
     // RoPE
-    std::unique_ptr<RotaryEmbedding> rotary_emb_;
+    std::array<std::unique_ptr<RotaryEmbedding>, kNumStages> rotary_embeds_;
     
     // Helper functions
     void load_embeddings();
     void load_layers();
     void load_output_layers();
+    int layer_to_stage(int layer_idx) const { return layer_idx / kLayersPerStage; }
+    void initialize_streams();
 };
