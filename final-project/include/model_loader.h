@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <memory>
 #include <fstream>
+#include <vector>
 
 // Model loader for single binary file format
 class ModelLoader {
@@ -13,7 +14,7 @@ public:
     ~ModelLoader();
     
     // Load a tensor by name
-    Tensor load_tensor(const std::string& name);
+    Tensor load_tensor(const std::string& name, int device_id);
     
     // Check if tensor exists
     bool has_tensor(const std::string& name) const;
