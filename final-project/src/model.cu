@@ -710,13 +710,17 @@ void LFM2Model::load_output_layers() {
         lm_head_ = Tensor::load_from_file("lm_head.weight", last_device);
     } else {
         lm_head_ = embed_tokens_.to(last_device);
-        std::cout << "  Using tied weights for LM head" << std::endl;
+        if(mpi_rank_ == 0) {
+            std::cout << "  Using tied weights for LM head" << std::endl;
+        }
         CHECK_CUDA(cudaSetDevice(last_device));
         CHECK_CUDA(cudaStreamSynchronize(0));
     }
 }
 
-void LFM2Model::forward(const int* input_ids_host, float* output_host, int num_samples) {
+void LFM2Model::forward(const int* input_ids_host,
+                        float* output_host,
+                        int num_samples, size_t seq_len) {
 
 }
 

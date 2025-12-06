@@ -104,128 +104,139 @@ int main(int argc, char* argv[]) {
     std::string input_file = "data/inputs.bin";
     std::string output_file = "data/outputs.bin";
     
+    int *inputs = nullptr;
+    float *outputs = nullptr;
     int32_t total_samples = 0;
     int32_t seq_length = 0;
-    std::vector<int> all_inputs;
 
-    if (mpi_rank == 0) fprintf(stdout, "Initializing inputs and outputs...\n");
+
+    if (mpi_rank == 0) fprintf(stdout, "Initializing inputs and outputs...");
+
+    std::ifstream infile(input_file, std::ios::binary);
+    if (!infile) {
+        fprintf(stderr, "Failed to open input file: %s\n", input_file.c_str());
+        MPI_Abort(MPI_COMM_WORLD, 1);
+    }
+
+    total_samples = read_int32(infile);
+    seq_length = read_int32(infile);
     
     if (mpi_rank == 0) {
-        std::ifstream infile(input_file, std::ios::binary);
-        if (!infile) {
-            fprintf(stderr, "Failed to open input file: %s\n", input_file.c_str());
-            MPI_Abort(MPI_COMM_WORLD, 1);
-        }
-
-        total_samples = read_int32(infile);
-        seq_length = read_int32(infile);
-        num_samples = std::min(num_samples, static_cast<int>(total_samples));
-
+        fprintf(stdout, "Done!\n");
         fprintf(stdout, "Input file info:\n");
         fprintf(stdout, "  Total samples: %d\n", total_samples);
         fprintf(stdout, "  Sequence length: %d\n", seq_length);
-        fprintf(stdout, "  Processing samples: %d\n\n", num_samples);
-
-        all_inputs.resize(static_cast<size_t>(num_samples) * seq_length);
-        for (int i = 0; i < num_samples; i++) {
-            std::vector<int32_t> temp_input(seq_length);
-            infile.read(reinterpret_cast<char*>(temp_input.data()), seq_length * sizeof(int32_t));
-            
-            if (!infile && i < num_samples - 1) {
-                fprintf(stderr, "Warning: Could only read %d samples\n", i);
-                num_samples = i + 1;
-                break;
-            }
-            
-            for (int j = 0; j < seq_length; j++) {
-                all_inputs[i * seq_length + j] = static_cast<int>(temp_input[j]);
-            }
-        }
-        
-        infile.close();
+        fprintf(stdout, "  Processing samples: %d\n", num_samples);
+        fprintf(stdout, "\n");
     }
 
-    MPI_Bcast(&num_samples, 1, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(&seq_length, 1, MPI_INT, 0, MPI_COMM_WORLD);
-
-    int local_samples = num_samples / mpi_size;
-    int processed_samples = local_samples * mpi_size;
-    if (local_samples == 0) {
+    // devide io range from node 0 to 3
+    int node_samples = (num_samples / mpi_size);
+    
+    int node_start = mpi_rank * node_samples;
+    int node_end;
+    
+    if (mpi_rank == mpi_size - 1) {
+        node_end = num_samples;
+    } else {
+        node_end = (mpi_rank + 1) * node_samples;
+    }
+    node_samples = node_end - node_start;
+    
+    
+    if (node_samples == 0) {
         MPI_Finalize();
         return 0;
     }
-    if (mpi_rank == 0 && processed_samples != num_samples) {
-        fprintf(stdout, "Sharding trims samples to %d to evenly divide across %d ranks.\n",
-                processed_samples, mpi_size);
+    
+    
+    cudaMallocHost(&inputs, (node_end - node_start) * seq_length * sizeof(int));
+    // outputs -> will be gathered to node 0's outputs    
+    CHECK_CUDA(cudaMallocHost(&outputs, num_samples * VOCAB_SIZE * sizeof(float)));
+
+    // Load inputs
+    long long header_offset = 2 * sizeof(int32_t);
+    infile.seekg(header_offset + (long long)node_start * seq_length * sizeof(int32_t), std::ios::beg);
+    for (int i = 0; i < node_samples; i++) {
+        std::vector<int32_t> temp_input(seq_length);
+        infile.read(reinterpret_cast<char*>(temp_input.data()), seq_length * sizeof(int32_t));
+        
+        if (!infile && i < num_samples - 1) {
+            fprintf(stderr, "Warning: Could only read %d samples\n", i);
+            break;
+        }
+        
+        // Copy to pinned memory buffer
+        for (int j = 0; j < seq_length; j++) {
+            inputs[i * seq_length + j] = static_cast<int>(temp_input[j]);
+        }
     }
+    
+    infile.close();
 
-    std::vector<int> local_inputs(static_cast<size_t>(local_samples) * seq_length);
-    MPI_Scatter(mpi_rank == 0 ? all_inputs.data() : nullptr,
-                local_samples * seq_length, MPI_INT,
-                local_inputs.data(),
-                local_samples * seq_length, MPI_INT,
-                0, MPI_COMM_WORLD);
 
-    if (mpi_rank == 0) fprintf(stdout, "Loading model from %s...\n", model_file.c_str());
+    // Load model
+    if (mpi_rank == 0) fprintf(stdout, "Loading model from %s...", model_file.c_str());
     LFM2Model model(model_file, mpi_rank);
 
-    if (run_warmup && local_samples > 0) {
-        std::vector<int> warmup_input(local_inputs.begin(),
-                                      local_inputs.begin() + seq_length);
+    /* Warm-up */
+    if (run_warmup && mpi_rank == 0) {
+        fprintf(stdout, "Warming up...");
+        std::vector<int> warmup_input(inputs, inputs + seq_length);
         Tensor warmup_logits;
-        model.forward(warmup_input, warmup_logits);
-        CHECK_CUDA(cudaSetDevice(warmup_logits.device_id()));
-        CHECK_CUDA(cudaDeviceSynchronize());
+        for (int i = 0; i < 3; i++) {
+            model.forward(warmup_input, warmup_logits);
+        }
+        fprintf(stdout, "Done!\n\n");
     }
 
-    MPI_Barrier(MPI_COMM_WORLD);
+    ////////////////////////////////////////////////////////////////////
+    // MODEL COMPUTATION                                              //
+    ////////////////////////////////////////////////////////////////////
 
     double st = 0.0, et = 0.0;
+
     if (mpi_rank == 0) {
-        fprintf(stdout, "Running inference...\n");
-        st = get_time();
+        fprintf(stdout, "Generating...");
+        fflush(stdout);
     }
-
-    std::vector<float> local_outputs(static_cast<size_t>(local_samples) * VOCAB_SIZE);
-
-    for (int sample_idx = 0; sample_idx < local_samples; sample_idx++) {
-        std::vector<int> input_ids(local_inputs.begin() + sample_idx * seq_length,
-                                   local_inputs.begin() + (sample_idx + 1) * seq_length);
-        Tensor logits;
-        model.forward(input_ids, logits);
-        CHECK_CUDA(cudaSetDevice(logits.device_id()));
-        CHECK_CUDA(cudaMemcpy(local_outputs.data() + static_cast<size_t>(sample_idx) * VOCAB_SIZE,
-                              logits.data(), VOCAB_SIZE * sizeof(float),
-                              cudaMemcpyDeviceToHost));
-    }
-
     MPI_Barrier(MPI_COMM_WORLD);
 
-    if (mpi_rank == 0) {
-        et = get_time();
-        fprintf(stdout, "Done!\n");
-        fprintf(stdout, "Elapsed time: %lf (sec)\n", et - st);
-        fprintf(stdout, "Throughput: %lf (samples/sec)\n\n", 
-                processed_samples / (et - st));
-    }
+    if (mpi_rank == 0) st = get_time();
 
-    std::vector<float> global_outputs;
-    if (mpi_rank == 0) {
-        global_outputs.resize(static_cast<size_t>(processed_samples) * VOCAB_SIZE);
-    }
+    /* Call the main computation */
+    
+    
 
-    MPI_Gather(local_outputs.data(), local_samples * VOCAB_SIZE, MPI_FLOAT,
-               mpi_rank == 0 ? global_outputs.data() : nullptr,
-               local_samples * VOCAB_SIZE, MPI_FLOAT,
+    // model.forward 내부에서 동기화 및 outputs 카피까지 끝낸다.
+    model.forward(inputs, outputs, node_samples, seq_length);
+    MPI_Barrier(MPI_COMM_WORLD);
+
+    // todo: model.forward에서 마이크로배치 단위로 Isend하도록 바꿔야 함.
+    MPI_Gather(outputs, node_samples * VOCAB_SIZE, MPI_FLOAT,
+               outputs, node_samples * VOCAB_SIZE, MPI_FLOAT,
                0, MPI_COMM_WORLD);
 
     if (mpi_rank == 0) {
+        et = get_time();
+        /* Print the result */
+        fprintf(stdout, "Done!\n");
+        fprintf(stdout, "Elapsed time: %lf (sec)\n", et - st);
+        fprintf(stdout, "Throughput: %lf (samples/sec)\n\n", 
+                num_samples / (et - st));
+    }
+
+    ////////////////////////////////////////////////////////////////////
+    // FINALIZATION                                                   //
+    ////////////////////////////////////////////////////////////////////
+
+    if (mpi_rank == 0) {
+        /* Save outputs */
         fprintf(stdout, "Saving outputs to %s...", output_file.c_str());
         std::ofstream outfile(output_file, std::ios::binary);
-        write_int32(outfile, processed_samples);
+        write_int32(outfile, num_samples);
         write_int32(outfile, VOCAB_SIZE);
-        outfile.write(reinterpret_cast<const char*>(global_outputs.data()),
-                      static_cast<std::streamsize>(global_outputs.size() * sizeof(float)));
+        outfile.write(reinterpret_cast<const char*>(outputs), num_samples * VOCAB_SIZE * sizeof(float));
         outfile.close();
         fprintf(stdout, "Done!\n");
 
@@ -242,7 +253,12 @@ int main(int argc, char* argv[]) {
             int32_t ans_num_samples = read_int32(ansfile);
             int32_t ans_vocab_size = read_int32(ansfile);
         
-            int num_compare = std::min(processed_samples, ans_num_samples);
+            // Reopen outputs.bin to read for comparison
+            std::ifstream outfile_read(output_file, std::ios::binary);
+            int32_t out_num_samples = read_int32(outfile_read);
+            (void)read_int32(outfile_read); // out_vocab_size - not used
+        
+            int num_compare = std::min(num_samples, std::min(ans_num_samples, out_num_samples));
             std::cout << "Comparing " << num_compare << " samples..." << std::endl;
             std::cout << "Threshold: 1e-3" << std::endl;
         
@@ -256,7 +272,13 @@ int main(int argc, char* argv[]) {
             float first_mismatch_answer = 0.0f;
             
             for (int sample_idx = 0; sample_idx < num_compare; sample_idx++) {
+                std::vector<float> output_logits(VOCAB_SIZE);
                 std::vector<float> answer_logits(VOCAB_SIZE);
+                
+                // Read logits from both files
+                for (size_t i = 0; i < VOCAB_SIZE; i++) {
+                    output_logits[i] = read_float(outfile_read);
+                }
                 
                 for (int32_t i = 0; i < ans_vocab_size; i++) {
                     if (i < static_cast<int32_t>(VOCAB_SIZE)) {
@@ -266,23 +288,23 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 
-                const float* output_ptr = global_outputs.data() + static_cast<size_t>(sample_idx) * VOCAB_SIZE;
-                
+                // Compare values
                 for (size_t i = 0; i < VOCAB_SIZE; i++) {
-                    float diff = std::abs(output_ptr[i] - answer_logits[i]);
+                    float diff = std::abs(output_logits[i] - answer_logits[i]);
                     total_values++;
                     
                     if (diff > THRESHOLD) {
                         if (first_mismatch_idx == -1) {
-                            first_mismatch_idx = sample_idx * VOCAB_SIZE + static_cast<int>(i);
-                            first_mismatch_output = output_ptr[i];
+                            first_mismatch_idx = sample_idx * VOCAB_SIZE + i;
+                            first_mismatch_output = output_logits[i];
                             first_mismatch_answer = answer_logits[i];
                         }
                         mismatches++;
                     }
                 }
                 
-                int top1_output = std::max_element(output_ptr, output_ptr + VOCAB_SIZE) - output_ptr;
+                // Check top-1 prediction
+                int top1_output = std::max_element(output_logits.begin(), output_logits.end()) - output_logits.begin();
                 int top1_answer = std::max_element(answer_logits.begin(), answer_logits.end()) - answer_logits.begin();
                 
                 if (top1_output == top1_answer) {
@@ -290,14 +312,17 @@ int main(int argc, char* argv[]) {
                 }
             }
             
+            outfile_read.close();
             ansfile.close();
             
             std::cout << std::endl;
             
+            // Print top-1 accuracy
             float top1_accuracy = (float)top1_matches / num_compare * 100.0f;
             std::cout << "Top-1 Prediction Accuracy: " << top1_accuracy << "% " 
                       << "(" << top1_matches << "/" << num_compare << ")" << std::endl;
             
+            // Final verdict
             if (mismatches == 0) {
                 fprintf(stdout, "VALID\n");
             } else {
@@ -313,8 +338,13 @@ int main(int argc, char* argv[]) {
                 fprintf(stdout, "Total mismatches: %d/%d\n", mismatches, total_values);
             }
         }
+
+        // Free pinned memory
+        CHECK_CUDA(cudaFreeHost(inputs));
+        CHECK_CUDA(cudaFreeHost(outputs));
     }
 
+    /* MPI Finalization */
     MPI_Finalize();
     return 0;
 }
