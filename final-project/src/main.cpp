@@ -182,11 +182,7 @@ int main(int argc, char* argv[]) {
     /* Warm-up */
     if (run_warmup && mpi_rank == 0) {
         fprintf(stdout, "Warming up...");
-        std::vector<int> warmup_input(inputs, inputs + seq_length);
-        Tensor warmup_logits;
-        for (int i = 0; i < 3; i++) {
-            model.forward(warmup_input, warmup_logits);
-        }
+        // do nothing for now
         fprintf(stdout, "Done!\n\n");
     }
 

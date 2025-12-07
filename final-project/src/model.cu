@@ -42,6 +42,80 @@ __global__ void causal_mask_kernel(float* scores, int seq_len) {
     if (col > row) scores[idx] = -INFINITY;
 }
 
+__global__ void qk_matmul_kernel(const float* q, const float* k, float* scores,
+                                 int batch_heads, int seq_len, int head_dim) {
+    // Grid: (seq_len, seq_len, batch_heads)
+    int col = blockIdx.x;
+    int row = blockIdx.y;
+    int bh = blockIdx.z;
+    int tid = threadIdx.x;
+    size_t q_base = ((size_t)bh * seq_len + row) * head_dim;
+    size_t k_base = ((size_t)bh * seq_len + col) * head_dim;
+    float sum = 0.0f;
+    for (int d = tid; d < head_dim; d += blockDim.x) {
+        sum += q[q_base + d] * k[k_base + d];
+    }
+    __shared__ float shmem[256];
+    shmem[tid] = sum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            shmem[tid] += shmem[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        size_t out_idx = ((size_t)bh * seq_len + row) * seq_len + col;
+        scores[out_idx] = shmem[0];
+    }
+}
+
+__global__ void apply_attention_mask_kernel(float* scores, const float* attn_mask,
+                                            int batch, int heads, int seq_len,
+                                            bool has_mask) {
+    int col = blockIdx.x;
+    int row = blockIdx.y;
+    int bh = blockIdx.z;
+    int b = bh / heads;
+    if (b >= batch) return;
+    size_t idx = ((size_t)bh * seq_len + row) * seq_len + col;
+    float v = scores[idx];
+    if (col > row) {
+        v = -INFINITY;
+    }
+    if (has_mask && attn_mask) {
+        float m = attn_mask[b * seq_len + col];
+        if (m <= 0.0f) v = -INFINITY;
+    }
+    scores[idx] = v;
+}
+
+__global__ void attn_value_matmul_kernel(const float* attn, const float* v,
+                                         float* out, int batch_heads,
+                                         int seq_len, int head_dim) {
+    int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= head_dim) return;
+    int row = blockIdx.y;
+    int bh = blockIdx.z;
+    size_t out_idx = ((size_t)bh * seq_len + row) * head_dim + d;
+    float sum = 0.0f;
+    for (int col = 0; col < seq_len; ++col) {
+        size_t attn_idx = ((size_t)bh * seq_len + row) * seq_len + col;
+        size_t v_idx = ((size_t)bh * seq_len + col) * head_dim + d;
+        sum += attn[attn_idx] * v[v_idx];
+    }
+    out[out_idx] = sum;
+}
+
+__global__ void build_attention_mask_kernel(const int* ids, float* mask,
+                                            int batch, int seq_len) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = batch * seq_len;
+    if (idx >= total) return;
+    int tok = ids[idx];
+    mask[idx] = (tok == 0) ? 0.0f : 1.0f;
+}
+
 // MoE helper kernels (duplicated to keep this TU self-contained)
 __device__ inline float sigmoidf_device(float x) {
     return 1.0f / (1.0f + expf(-x));
@@ -147,6 +221,27 @@ __global__ void finalize_output_kernel(const float* x,
         }
         output[token * hidden_size + h] = acc;
     }
+}
+
+__global__ void split_and_transpose_kernel(const float* __restrict__ in,
+                                           float* __restrict__ b_out,
+                                           float* __restrict__ c_out,
+                                           float* __restrict__ gate_out,
+                                           int batch, int seq_len, int hidden_size) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    size_t total_elements = (size_t)batch * hidden_size * seq_len;
+    if (idx >= total_elements) return;
+
+    int s = idx % seq_len;
+    int h = (idx / seq_len) % hidden_size;
+    int b = idx / (seq_len * hidden_size);
+
+    size_t row = (size_t)b * seq_len + s;
+    size_t in_offset_base = row * (3 * hidden_size);
+
+    b_out[idx]    = in[in_offset_base + h];
+    c_out[idx]    = in[in_offset_base + h + hidden_size];
+    gate_out[idx] = in[in_offset_base + h + 2 * hidden_size];
 }
 
 } // namespace
@@ -359,7 +454,6 @@ Attention::Attention(int layer_idx, int device_id) : layer_idx_(layer_idx), devi
 void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                        const Tensor* attention_mask, Tensor& output, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(device_id_));
-    (void)attention_mask;
     // x: (batch, seq_len, hidden_size)
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
@@ -401,35 +495,42 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     tensor_ops::repeat_kv(v, NUM_KEY_VALUE_GROUPS, v_repeated, stream);
 
     float scale = 1.0f / std::sqrt((float)HEAD_DIM);
-    Tensor attn_output({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, device_id_);
+    int batch_heads = static_cast<int>(batch * NUM_ATTENTION_HEADS);
+    Tensor scores({batch, NUM_ATTENTION_HEADS, seq_len, seq_len}, device_id_);
+    int qk_threads = static_cast<int>(std::min<size_t>(256, HEAD_DIM));
+    dim3 grid_scores(seq_len, seq_len, batch_heads);
+    size_t qk_shmem = static_cast<size_t>(qk_threads) * sizeof(float);
+    qk_matmul_kernel<<<grid_scores, qk_threads, qk_shmem, stream>>>(
+        q.data(), k_repeated.data(), scores.data(),
+        batch_heads, static_cast<int>(seq_len), static_cast<int>(HEAD_DIM));
+    CHECK_CUDA(cudaGetLastError());
 
-    for (size_t b = 0; b < batch; b++) {
-        for (size_t h = 0; h < NUM_ATTENTION_HEADS; h++) {
-            Tensor q_head({seq_len, HEAD_DIM},
-                          q.data() + ((b * NUM_ATTENTION_HEADS + h) * seq_len * HEAD_DIM),
-                          false, device_id_);
-            Tensor k_head({seq_len, HEAD_DIM},
-                          k_repeated.data() + ((b * NUM_ATTENTION_HEADS + h) * seq_len * HEAD_DIM),
-                          false, device_id_);
-            Tensor v_head({seq_len, HEAD_DIM},
-                          v_repeated.data() + ((b * NUM_ATTENTION_HEADS + h) * seq_len * HEAD_DIM),
-                          false, device_id_);
-            Tensor scores({seq_len, seq_len}, device_id_);
-            tensor_ops::matmul_transposed(q_head, k_head, scores, stream);
-            tensor_ops::mul_scalar(scores, scale, scores, stream);
-            int total = static_cast<int>(seq_len * seq_len);
-            causal_mask_kernel<<<(total + BLOCK - 1) / BLOCK, BLOCK, 0, stream>>>(scores.data(), static_cast<int>(seq_len));
-            CHECK_CUDA(cudaGetLastError());
-            Tensor attn_weights({seq_len, seq_len}, device_id_);
-            tensor_ops::softmax(scores, attn_weights, -1, stream);
+    tensor_ops::mul_scalar(scores, scale, scores, stream);
 
-            Tensor attn_head({seq_len, HEAD_DIM}, device_id_);
-            tensor_ops::matmul(attn_weights, v_head, attn_head, stream);
-            size_t offset = ((b * NUM_ATTENTION_HEADS + h) * seq_len) * HEAD_DIM;
-            CHECK_CUDA(cudaMemcpyAsync(attn_output.data() + offset, attn_head.data(),
-                                  seq_len * HEAD_DIM * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-        }
+    bool has_mask = (attention_mask != nullptr && attention_mask->data() != nullptr);
+    if (has_mask || seq_len > 0) {
+        apply_attention_mask_kernel<<<grid_scores, 1, 0, stream>>>(
+            scores.data(),
+            has_mask ? attention_mask->data() : nullptr,
+            static_cast<int>(batch),
+            static_cast<int>(NUM_ATTENTION_HEADS),
+            static_cast<int>(seq_len),
+            has_mask);
+        CHECK_CUDA(cudaGetLastError());
     }
+
+    Tensor attn_weights({batch, NUM_ATTENTION_HEADS, seq_len, seq_len}, device_id_);
+    tensor_ops::softmax(scores, attn_weights, -1, stream);
+
+    Tensor attn_output({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, device_id_);
+    int out_threads = static_cast<int>(std::min<size_t>(256, HEAD_DIM));
+    dim3 grid_out((HEAD_DIM + out_threads - 1) / out_threads,
+                  seq_len,
+                  batch_heads);
+    attn_value_matmul_kernel<<<grid_out, out_threads, 0, stream>>>(
+        attn_weights.data(), v_repeated.data(), attn_output.data(),
+        batch_heads, static_cast<int>(seq_len), static_cast<int>(HEAD_DIM));
+    CHECK_CUDA(cudaGetLastError());
 
     Tensor attn_transposed({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM}, device_id_);
     tensor_ops::transpose_bshd_to_bhsd(attn_output, attn_transposed, stream);
@@ -474,9 +575,7 @@ ShortConv::ShortConv(int layer_idx, int device_id) : layer_idx_(layer_idx), devi
 void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(device_id_));
     // x: (batch, seq_len, hidden_size)
-    // Python: BCx = self.in_proj(x).transpose(-1, -2)
-    // Result: (batch, 3*hidden_size, seq_len) for Conv1d
-    
+
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
@@ -498,14 +597,23 @@ void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
         CHECK_CUDA(cudaGetLastError());
     }
     
-    Tensor BCx_seq = in_proj_out.view({batch, seq_len, 3 * hidden_size});
-    Tensor BCx({batch, 3 * hidden_size, seq_len}, device_id_);
-    tensor_ops::transpose_bsh_to_bhs(BCx_seq, BCx, stream);
-    
-    Tensor B({batch, hidden_size, seq_len}, BCx.data(), false, device_id_);
-    Tensor C({batch, hidden_size, seq_len}, BCx.data() + hidden_size * seq_len, false, device_id_);
-    Tensor x_gate({batch, hidden_size, seq_len}, BCx.data() + 2 * hidden_size * seq_len, false, device_id_);
-    
+    Tensor B({batch, hidden_size, seq_len}, device_id_);
+    Tensor C({batch, hidden_size, seq_len}, device_id_);
+    Tensor x_gate({batch, hidden_size, seq_len}, device_id_);
+
+    size_t total_elems = batch * hidden_size * seq_len;
+    int threads = 256;
+    int blocks = static_cast<int>((total_elems + threads - 1) / threads);
+    split_and_transpose_kernel<<<blocks, threads, 0, stream>>>(
+        in_proj_out.data(),
+        B.data(),
+        C.data(),
+        x_gate.data(),
+        static_cast<int>(batch),
+        static_cast<int>(seq_len),
+        static_cast<int>(hidden_size));
+    CHECK_CUDA(cudaGetLastError());
+
     // Bx = B * x_gate (element-wise)
     Tensor Bx({batch, hidden_size, seq_len}, device_id_);
     tensor_ops::mul(B, x_gate, Bx, stream);
@@ -576,7 +684,6 @@ DecoderLayer::DecoderLayer(int layer_idx, bool is_attention_layer, int device_id
 void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                           const Tensor* attention_mask, Tensor& output, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(device_id_));
-    (void)attention_mask;
     // Input norm
     Tensor normed_input(x.shape(), device_id_);
     input_layernorm_->forward(x, normed_input, stream);
@@ -721,77 +828,153 @@ void LFM2Model::load_output_layers() {
 void LFM2Model::forward(const int* input_ids_host,
                         float* output_host,
                         int num_samples, size_t seq_len) {
+    if (num_samples <= 0) return;
 
-}
+    const int microbatch_size = 2;
+    const int num_microbatches = num_samples / microbatch_size;
 
-void LFM2Model::forward(const std::vector<int>& input_ids, Tensor& logits) {
-    size_t batch = 1;
-    size_t seq_len = input_ids.size();
+    std::array<size_t, kNumStages> stage_start{};
+    std::array<size_t, kNumStages> stage_end{};
+    for (int s = 0; s < kNumStages; ++s) {
+        stage_start[s] = static_cast<size_t>(s) * kLayersPerStage;
+        stage_end[s] = (s == kNumStages - 1) ? NUM_HIDDEN_LAYERS : stage_start[s] + kLayersPerStage;
+    }
 
     std::array<Tensor, kNumStages> cos;
     std::array<Tensor, kNumStages> sin;
     for (int s = 0; s < kNumStages; ++s) {
+        CHECK_CUDA(cudaSetDevice(stage_devices_[s]));
         cos[s] = Tensor({seq_len, HEAD_DIM}, stage_devices_[s]);
         sin[s] = Tensor({seq_len, HEAD_DIM}, stage_devices_[s]);
         rotary_embeds_[s]->forward(seq_len, cos[s], sin[s], stage_streams_[s]);
     }
-    
+
+    std::vector<int> microbatch_actual(num_microbatches);
+    for (int mb = 0; mb < num_microbatches; ++mb) {
+        int remaining = num_samples - mb * microbatch_size;
+        microbatch_actual[mb] = remaining > microbatch_size ? microbatch_size : remaining;
+    }
+
+    std::vector<std::array<Tensor, kNumStages>> activations(num_microbatches);
+    std::vector<std::array<Tensor, kNumStages>> attn_masks(num_microbatches);
+
+    std::vector<std::array<cudaEvent_t, kNumStages>> mb_events(num_microbatches);
+    for (int mb = 0; mb < num_microbatches; ++mb) {
+        for (int s = 0; s < kNumStages; ++s) {
+            CHECK_CUDA(cudaSetDevice(stage_devices_[s]));
+            CHECK_CUDA(cudaEventCreateWithFlags(&mb_events[mb][s], cudaEventDisableTiming));
+        }
+    }
+
     CHECK_CUDA(cudaSetDevice(stage_devices_[0]));
-    Tensor hidden_states({batch, seq_len, HIDDEN_SIZE}, stage_devices_[0]);
     int* ids_dev = nullptr;
-    CHECK_CUDA(cudaMalloc(&ids_dev, seq_len * sizeof(int)));
-    CHECK_CUDA(cudaMemcpyAsync(ids_dev, input_ids.data(), seq_len * sizeof(int),
-                               cudaMemcpyHostToDevice, stage_streams_[0]));
-    int total_embed = static_cast<int>(seq_len * HIDDEN_SIZE);
-    embedding_lookup_kernel<<<(total_embed + BLOCK - 1) / BLOCK, BLOCK, 0, stage_streams_[0]>>>(
-        ids_dev, embed_tokens_.data(), hidden_states.data(),
-        static_cast<int>(seq_len), static_cast<int>(HIDDEN_SIZE));
-    CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaFree(ids_dev));
-    
-    Tensor current = std::move(hidden_states);
-    for (int stage = 0; stage < kNumStages; ++stage) {
-        cudaStream_t stream = stage_streams_[stage];
-        int device_id = stage_devices_[stage];
-        CHECK_CUDA(cudaSetDevice(device_id));
-        if (stage > 0) {
-            CHECK_CUDA(cudaStreamWaitEvent(stream, stage_events_[stage - 1], 0));
-        }
+    CHECK_CUDA(cudaMalloc(&ids_dev, static_cast<size_t>(microbatch_size) * seq_len * sizeof(int)));
 
-        size_t start_layer = static_cast<size_t>(stage) * kLayersPerStage;
-        size_t end_layer = (stage == kNumStages - 1)
-                               ? NUM_HIDDEN_LAYERS
-                               : start_layer + kLayersPerStage;
+    for (int t = 0; t < num_microbatches + kNumStages - 1; ++t) {
+        for (int stage = 0; stage < kNumStages; ++stage) {
+            int mb = t - stage;
+            if (mb < 0 || mb >= num_microbatches) continue;
 
-        Tensor stage_output = std::move(current);
-        for (size_t i = start_layer; i < end_layer; ++i) {
-            Tensor tmp(stage_output.shape(), device_id);
-            layers_[i]->forward(stage_output, cos[stage], sin[stage], nullptr, tmp, stream);
-            stage_output = std::move(tmp);
-        }
+            const int batch = microbatch_actual[mb];
+            cudaStream_t stream = stage_streams_[stage];
+            int device_id = stage_devices_[stage];
+            CHECK_CUDA(cudaSetDevice(device_id));
 
-        CHECK_CUDA(cudaEventRecord(stage_events_[stage], stream));
+            if (stage == 0) {
+                const int* host_ptr = input_ids_host + static_cast<size_t>(mb) * microbatch_size * seq_len;
+                size_t copy_elems = static_cast<size_t>(batch) * seq_len;
+                CHECK_CUDA(cudaMemcpyAsync(ids_dev, host_ptr,
+                                           copy_elems * sizeof(int),
+                                           cudaMemcpyHostToDevice, stream));
 
-        if (stage < kNumStages - 1) {
-            Tensor next(stage_output.shape(), stage_devices_[stage + 1]);
-            CHECK_CUDA(cudaStreamWaitEvent(stage_streams_[stage + 1], stage_events_[stage], 0));
-            tensor_copy_peer(next, stage_output, stage_streams_[stage + 1]);
-            current = std::move(next);
-        } else {
-            Tensor normed_output({batch, seq_len, HIDDEN_SIZE}, device_id);
-            norm_->forward(stage_output, normed_output, stream);
+                Tensor mask({static_cast<size_t>(batch), seq_len}, device_id);
+                int mask_blocks = (batch * static_cast<int>(seq_len) + BLOCK - 1) / BLOCK;
+                build_attention_mask_kernel<<<mask_blocks, BLOCK, 0, stream>>>(
+                    ids_dev, mask.data(), batch, static_cast<int>(seq_len));
+                CHECK_CUDA(cudaGetLastError());
 
-            Tensor last_hidden({batch, 1, HIDDEN_SIZE}, device_id);
-            const float* last_ptr = normed_output.data() + (seq_len - 1) * HIDDEN_SIZE;
-            CHECK_CUDA(cudaMemcpyAsync(last_hidden.data(), last_ptr, HIDDEN_SIZE * sizeof(float),
-                                       cudaMemcpyDeviceToDevice, stream));
-            Tensor last_hidden_flat = last_hidden.view({batch, HIDDEN_SIZE});
-            logits = Tensor({batch, VOCAB_SIZE}, device_id);
-            tensor_ops::matmul_transposed(last_hidden_flat, lm_head_, logits, stream);
-            current = std::move(stage_output);
+                Tensor hidden({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE}, device_id);
+                int tokens_per_sample = static_cast<int>(seq_len);
+                int hidden_per_token = static_cast<int>(HIDDEN_SIZE);
+                int blocks = static_cast<int>(((size_t)tokens_per_sample * hidden_per_token + BLOCK - 1) / BLOCK);
+                for (int b = 0; b < batch; ++b) {
+                    const int* ids_ptr = ids_dev + static_cast<size_t>(b) * seq_len;
+                    float* out_ptr = hidden.data() + static_cast<size_t>(b) * seq_len * HIDDEN_SIZE;
+                    embedding_lookup_kernel<<<blocks, BLOCK, 0, stream>>>(
+                        ids_ptr, embed_tokens_.data(), out_ptr,
+                        tokens_per_sample, hidden_per_token);
+                    CHECK_CUDA(cudaGetLastError());
+                }
+
+                Tensor stage_output = std::move(hidden);
+                attn_masks[mb][stage] = std::move(mask);
+                const Tensor* mask_ptr = &attn_masks[mb][stage];
+                for (size_t i = stage_start[stage]; i < stage_end[stage]; ++i) {
+                    Tensor tmp(stage_output.shape(), device_id);
+                    layers_[i]->forward(stage_output, cos[stage], sin[stage], mask_ptr, tmp, stream);
+                    stage_output = std::move(tmp);
+                }
+
+                activations[mb][stage] = std::move(stage_output);
+                CHECK_CUDA(cudaEventRecord(mb_events[mb][stage], stream));
+            } else {
+                CHECK_CUDA(cudaStreamWaitEvent(stream, mb_events[mb][stage - 1], 0));
+
+                const Tensor& prev = activations[mb][stage - 1];
+                Tensor current(prev.shape(), device_id);
+                tensor_copy_peer(current, prev, stream);
+
+                const Tensor& prev_mask = attn_masks[mb][stage - 1];
+                Tensor current_mask(prev_mask.shape(), device_id);
+                tensor_copy_peer(current_mask, prev_mask, stream);
+                attn_masks[mb][stage] = std::move(current_mask);
+                const Tensor* mask_ptr = &attn_masks[mb][stage];
+
+                Tensor stage_output = std::move(current);
+                for (size_t i = stage_start[stage]; i < stage_end[stage]; ++i) {
+                    Tensor tmp(stage_output.shape(), device_id);
+                    layers_[i]->forward(stage_output, cos[stage], sin[stage], mask_ptr, tmp, stream);
+                    stage_output = std::move(tmp);
+                }
+
+                if (stage == kNumStages - 1) {
+                    Tensor normed_output({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE}, device_id);
+                    norm_->forward(stage_output, normed_output, stream);
+
+                    Tensor last_hidden({static_cast<size_t>(batch), HIDDEN_SIZE}, device_id);
+                    for (int b = 0; b < batch; ++b) {
+                        const float* src = normed_output.data() +
+                                           ((static_cast<size_t>(b) * seq_len + (seq_len - 1)) * HIDDEN_SIZE);
+                        float* dst = last_hidden.data() + static_cast<size_t>(b) * HIDDEN_SIZE;
+                        CHECK_CUDA(cudaMemcpyAsync(dst, src, HIDDEN_SIZE * sizeof(float),
+                                                   cudaMemcpyDeviceToDevice, stream));
+                    }
+
+                    Tensor logits_dev({static_cast<size_t>(batch), VOCAB_SIZE}, device_id);
+                    tensor_ops::matmul_transposed(last_hidden, lm_head_, logits_dev, stream);
+
+                    size_t host_offset = static_cast<size_t>(mb * microbatch_size) * VOCAB_SIZE;
+                    CHECK_CUDA(cudaMemcpyAsync(output_host + host_offset, logits_dev.data(),
+                                               static_cast<size_t>(batch) * VOCAB_SIZE * sizeof(float),
+                                               cudaMemcpyDeviceToHost, stream));
+                }
+
+                activations[mb][stage] = std::move(stage_output);
+                CHECK_CUDA(cudaEventRecord(mb_events[mb][stage], stream));
+            }
         }
     }
 
     CHECK_CUDA(cudaSetDevice(stage_devices_[kNumStages - 1]));
     CHECK_CUDA(cudaStreamSynchronize(stage_streams_[kNumStages - 1]));
+
+    for (int mb = 0; mb < num_microbatches; ++mb) {
+        for (int s = 0; s < kNumStages; ++s) {
+            CHECK_CUDA(cudaSetDevice(stage_devices_[s]));
+            CHECK_CUDA(cudaEventDestroy(mb_events[mb][s]));
+        }
+    }
+
+    CHECK_CUDA(cudaSetDevice(stage_devices_[0]));
+    if (ids_dev) CHECK_CUDA(cudaFree(ids_dev));
 }

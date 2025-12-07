@@ -18,7 +18,6 @@ public:
     ~LFM2Model();
     
     // Forward pass
-    void forward(const std::vector<int>& input_ids, Tensor& logits);
     void forward(const int* input_ids_host, float* output_host, int num_samples, size_t seq_len);
     
 private:
