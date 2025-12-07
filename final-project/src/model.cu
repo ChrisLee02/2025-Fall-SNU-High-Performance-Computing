@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <random>
 #include <cstring>
+#include <cstdlib>
 #include <cfloat>
 #include <vector>
 #include <mpi.h>
@@ -259,6 +260,24 @@ MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::stri
     w1_ = Tensor::load_from_file(w1_file, device_id_);
     w2_ = Tensor::load_from_file(w2_file, device_id_);
     w3_ = Tensor::load_from_file(w3_file, device_id_);
+
+    size_t gate_bytes = static_cast<size_t>(MAX_TOKENS) * INTERMEDIATE_SIZE * sizeof(float);
+    size_t y_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(float);
+    CHECK_CUDA(cudaSetDevice(device_id_));
+    CHECK_CUDA(cudaMalloc(&gate_buf_, gate_bytes));
+    CHECK_CUDA(cudaMalloc(&gate_silu_buf_, gate_bytes));
+    CHECK_CUDA(cudaMalloc(&up_buf_, gate_bytes));
+    CHECK_CUDA(cudaMalloc(&hidden_buf_, gate_bytes));
+    CHECK_CUDA(cudaMalloc(&y_flat_buf_, y_bytes));
+}
+
+MLP::~MLP() {
+    CHECK_CUDA(cudaSetDevice(device_id_));
+    if (gate_buf_) CHECK_CUDA(cudaFree(gate_buf_));
+    if (gate_silu_buf_) CHECK_CUDA(cudaFree(gate_silu_buf_));
+    if (up_buf_) CHECK_CUDA(cudaFree(up_buf_));
+    if (hidden_buf_) CHECK_CUDA(cudaFree(hidden_buf_));
+    if (y_flat_buf_) CHECK_CUDA(cudaFree(y_flat_buf_));
 }
 
 void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
@@ -277,26 +296,30 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
     // gate = silu(x @ w1.T)
-    Tensor gate({batch * seq_len, intermediate_size}, device_id_);
+    Tensor gate({batch * seq_len, intermediate_size}, gate_buf_, false, device_id_);
     tensor_ops::matmul_transposed(x_flat, w1_, gate, stream);
-    Tensor gate_silu({batch * seq_len, intermediate_size}, device_id_);
+    Tensor gate_silu({batch * seq_len, intermediate_size}, gate_silu_buf_, false, device_id_);
     tensor_ops::silu(gate, gate_silu, stream);
     
     // up = x @ w3.T
-    Tensor up({batch * seq_len, intermediate_size}, device_id_);
+    Tensor up({batch * seq_len, intermediate_size}, up_buf_, false, device_id_);
     tensor_ops::matmul_transposed(x_flat, w3_, up, stream);
     
     // hidden = gate_silu * up
-    Tensor hidden({batch * seq_len, intermediate_size}, device_id_);
+    Tensor hidden({batch * seq_len, intermediate_size}, hidden_buf_, false, device_id_);
     tensor_ops::mul(gate_silu, up, hidden, stream);
     
     // y = hidden @ w2.T
-    Tensor y_flat({batch * seq_len, hidden_size}, device_id_);
+    Tensor y_flat({batch * seq_len, hidden_size}, y_flat_buf_, false, device_id_);
     tensor_ops::matmul_transposed(hidden, w2_, y_flat, stream);
-    
-    // Reshape and assign to output
-    y_flat.reshape({batch, seq_len, hidden_size});
-    y = std::move(y_flat);
+
+    size_t total_elems = batch * seq_len * hidden_size;
+    if (y.data() != y_flat.data()) {
+        CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(),
+                                   total_elems * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    y.reshape({batch, seq_len, hidden_size});
 }
 
 // SparseMoeBlock implementation
@@ -343,6 +366,18 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx, int device_id) : device_id_(device
         ss_bias << "layers." << layer_idx << ".feed_forward.expert_bias";
         expert_bias_ = Tensor::load_from_file(ss_bias.str(), device_id_);
     }
+
+    size_t tokens = MAX_TOKENS;
+    size_t router_bytes = tokens * NUM_EXPERTS * sizeof(float);
+    size_t topk_bytes = tokens * NUM_EXPERTS_PER_TOK;
+    size_t gate_bytes = tokens * NUM_EXPERTS_PER_TOK * MOE_INTERMEDIATE_SIZE * sizeof(float);
+    size_t y_bytes = tokens * HIDDEN_SIZE * sizeof(float);
+    CHECK_CUDA(cudaSetDevice(device_id_));
+    CHECK_CUDA(cudaMalloc(&router_logits_buf_, router_bytes));
+    CHECK_CUDA(cudaMalloc(&topk_idx_buf_, topk_bytes * sizeof(int)));
+    CHECK_CUDA(cudaMalloc(&topk_weight_buf_, topk_bytes * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&gate_out_buf_, gate_bytes));
+    CHECK_CUDA(cudaMalloc(&y_flat_buf_, y_bytes));
 }
 
 SparseMoeBlock::~SparseMoeBlock() {
@@ -350,9 +385,11 @@ SparseMoeBlock::~SparseMoeBlock() {
     if (w1_ptrs_) CHECK_CUDA(cudaFree(w1_ptrs_));
     if (w2_ptrs_) CHECK_CUDA(cudaFree(w2_ptrs_));
     if (w3_ptrs_) CHECK_CUDA(cudaFree(w3_ptrs_));
+    if (router_logits_buf_) CHECK_CUDA(cudaFree(router_logits_buf_));
     if (topk_idx_buf_) CHECK_CUDA(cudaFree(topk_idx_buf_));
     if (topk_weight_buf_) CHECK_CUDA(cudaFree(topk_weight_buf_));
     if (gate_out_buf_) CHECK_CUDA(cudaFree(gate_out_buf_));
+    if (y_flat_buf_) CHECK_CUDA(cudaFree(y_flat_buf_));
 }
 
 void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, cudaStream_t stream) {
@@ -365,14 +402,13 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     // Flatten
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
-    router_logits = Tensor({batch * seq_len, NUM_EXPERTS}, device_id_);
-    tensor_ops::matmul_transposed(x_flat, gate_, router_logits, stream);
+    Tensor router_logits_view({batch * seq_len, NUM_EXPERTS}, router_logits_buf_, false, device_id_);
+    tensor_ops::matmul_transposed(x_flat, gate_, router_logits_view, stream);
 
     int num_tokens = static_cast<int>(batch * seq_len);
     int topk_total = num_tokens * NUM_EXPERTS_PER_TOK;
-    ensure_topk_capacity(num_tokens, stream);
 
-    route_topk_kernel<<<num_tokens, 1, 0, stream>>>(router_logits.data(),
+    route_topk_kernel<<<num_tokens, 1, 0, stream>>>(router_logits_view.data(),
                                                          USE_EXPERT_BIAS ? expert_bias_.data() : nullptr,
                                                          topk_idx_buf_,
                                                          topk_weight_buf_,
@@ -385,7 +421,6 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     CHECK_CUDA(cudaGetLastError());
 
     int expert_hidden_size = static_cast<int>(experts_[0].w1().size(0));
-    ensure_gate_capacity(topk_total, expert_hidden_size, stream);
     Tensor gate_out({static_cast<size_t>(topk_total), static_cast<size_t>(expert_hidden_size)},
                     gate_out_buf_, false, device_id_);
 
@@ -397,7 +432,7 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
                                                                  NUM_EXPERTS_PER_TOK);
     CHECK_CUDA(cudaGetLastError());
 
-    Tensor y_flat({batch * seq_len, hidden_size}, device_id_);
+    Tensor y_flat({batch * seq_len, hidden_size}, y_flat_buf_, false, device_id_);
     finalize_output_kernel<<<num_tokens, 256, 0, stream>>>(x_flat.data(), w2_ptrs_, topk_idx_buf_,
                                                 topk_weight_buf_, gate_out.data(),
                                                 y_flat.data(),
@@ -406,30 +441,17 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
                                                 NUM_EXPERTS_PER_TOK);
     CHECK_CUDA(cudaGetLastError());
 
-    y_flat.reshape({batch, seq_len, hidden_size});
-    y = std::move(y_flat);
-}
-
-void SparseMoeBlock::ensure_topk_capacity(size_t num_tokens, cudaStream_t stream) {
-    (void)stream;
-    size_t required = num_tokens * NUM_EXPERTS_PER_TOK;
-    if (required <= topk_capacity_) return;
-    if (topk_idx_buf_) CHECK_CUDA(cudaFree(topk_idx_buf_));
-    if (topk_weight_buf_) CHECK_CUDA(cudaFree(topk_weight_buf_));
-    topk_capacity_ = required;
-    CHECK_CUDA(cudaSetDevice(device_id_));
-    CHECK_CUDA(cudaMalloc(&topk_idx_buf_, topk_capacity_ * sizeof(int)));
-    CHECK_CUDA(cudaMalloc(&topk_weight_buf_, topk_capacity_ * sizeof(float)));
-}
-
-void SparseMoeBlock::ensure_gate_capacity(size_t topk_total, size_t expert_hidden_size, cudaStream_t stream) {
-    (void)stream;
-    size_t required = topk_total * expert_hidden_size;
-    if (required <= gate_capacity_) return;
-    if (gate_out_buf_) CHECK_CUDA(cudaFree(gate_out_buf_));
-    gate_capacity_ = required;
-    CHECK_CUDA(cudaSetDevice(device_id_));
-    CHECK_CUDA(cudaMalloc(&gate_out_buf_, gate_capacity_ * sizeof(float)));
+    if (y.data() != y_flat.data()) {
+        CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(),
+                                   batch * seq_len * hidden_size * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    y.reshape({batch, seq_len, hidden_size});
+    if (router_logits.data() != nullptr && router_logits.data() != router_logits_view.data()) {
+        CHECK_CUDA(cudaMemcpyAsync(router_logits.data(), router_logits_view.data(),
+                                   batch * seq_len * NUM_EXPERTS * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
 }
 
 // Attention implementation
@@ -449,6 +471,47 @@ Attention::Attention(int layer_idx, int device_id) : layer_idx_(layer_idx), devi
     
     q_layernorm_ = std::make_unique<RMSNorm>(ss_q_ln.str(), device_id_);
     k_layernorm_ = std::make_unique<RMSNorm>(ss_k_ln.str(), device_id_);
+
+    size_t tokens = MAX_TOKENS;
+    size_t qkv_full = tokens * NUM_ATTENTION_HEADS * HEAD_DIM;
+    size_t kv_compact = tokens * NUM_KEY_VALUE_HEADS * HEAD_DIM;
+    size_t scores_elems = MAX_BATCH_SIZE * NUM_ATTENTION_HEADS * MAX_SEQ_LEN * MAX_SEQ_LEN;
+    size_t output_elems = tokens * HIDDEN_SIZE;
+    CHECK_CUDA(cudaSetDevice(device_id_));
+    CHECK_CUDA(cudaMalloc(&q_proj_out_buf_, qkv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&k_proj_out_buf_, kv_compact * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&v_proj_out_buf_, kv_compact * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&q_normed_buf_, qkv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&k_normed_buf_, kv_compact * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&q_buf_, qkv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&k_buf_, kv_compact * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&v_buf_, kv_compact * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&k_repeated_buf_, qkv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&v_repeated_buf_, qkv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&scores_buf_, scores_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&attn_weights_buf_, scores_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&attn_output_buf_, qkv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&attn_transposed_buf_, qkv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&output_flat_buf_, output_elems * sizeof(float)));
+}
+
+Attention::~Attention() {
+    CHECK_CUDA(cudaSetDevice(device_id_));
+    if (q_proj_out_buf_) CHECK_CUDA(cudaFree(q_proj_out_buf_));
+    if (k_proj_out_buf_) CHECK_CUDA(cudaFree(k_proj_out_buf_));
+    if (v_proj_out_buf_) CHECK_CUDA(cudaFree(v_proj_out_buf_));
+    if (q_normed_buf_) CHECK_CUDA(cudaFree(q_normed_buf_));
+    if (k_normed_buf_) CHECK_CUDA(cudaFree(k_normed_buf_));
+    if (q_buf_) CHECK_CUDA(cudaFree(q_buf_));
+    if (k_buf_) CHECK_CUDA(cudaFree(k_buf_));
+    if (v_buf_) CHECK_CUDA(cudaFree(v_buf_));
+    if (k_repeated_buf_) CHECK_CUDA(cudaFree(k_repeated_buf_));
+    if (v_repeated_buf_) CHECK_CUDA(cudaFree(v_repeated_buf_));
+    if (scores_buf_) CHECK_CUDA(cudaFree(scores_buf_));
+    if (attn_weights_buf_) CHECK_CUDA(cudaFree(attn_weights_buf_));
+    if (attn_output_buf_) CHECK_CUDA(cudaFree(attn_output_buf_));
+    if (attn_transposed_buf_) CHECK_CUDA(cudaFree(attn_transposed_buf_));
+    if (output_flat_buf_) CHECK_CUDA(cudaFree(output_flat_buf_));
 }
 
 void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
@@ -463,9 +526,9 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
     // Project Q, K, V
-    Tensor q_proj_out({batch * seq_len, NUM_ATTENTION_HEADS * HEAD_DIM}, device_id_);
-    Tensor k_proj_out({batch * seq_len, NUM_KEY_VALUE_HEADS * HEAD_DIM}, device_id_);
-    Tensor v_proj_out({batch * seq_len, NUM_KEY_VALUE_HEADS * HEAD_DIM}, device_id_);
+    Tensor q_proj_out({batch * seq_len, NUM_ATTENTION_HEADS * HEAD_DIM}, q_proj_out_buf_, false, device_id_);
+    Tensor k_proj_out({batch * seq_len, NUM_KEY_VALUE_HEADS * HEAD_DIM}, k_proj_out_buf_, false, device_id_);
+    Tensor v_proj_out({batch * seq_len, NUM_KEY_VALUE_HEADS * HEAD_DIM}, v_proj_out_buf_, false, device_id_);
     
     tensor_ops::matmul_transposed(x_flat, q_proj_, q_proj_out, stream);
     tensor_ops::matmul_transposed(x_flat, k_proj_, k_proj_out, stream);
@@ -475,28 +538,28 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     Tensor k_reshaped = k_proj_out.view({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
     Tensor v_reshaped = v_proj_out.view({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
 
-    Tensor q_normed({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM}, device_id_);
-    Tensor k_normed({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM}, device_id_);
+    Tensor q_normed({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM}, q_normed_buf_, false, device_id_);
+    Tensor k_normed({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM}, k_normed_buf_, false, device_id_);
     q_layernorm_->forward(q_reshaped, q_normed, stream);
     k_layernorm_->forward(k_reshaped, k_normed, stream);
 
-    Tensor q({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, device_id_);
-    Tensor k({batch, NUM_KEY_VALUE_HEADS, seq_len, HEAD_DIM}, device_id_);
-    Tensor v({batch, NUM_KEY_VALUE_HEADS, seq_len, HEAD_DIM}, device_id_);
+    Tensor q({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, q_buf_, false, device_id_);
+    Tensor k({batch, NUM_KEY_VALUE_HEADS, seq_len, HEAD_DIM}, k_buf_, false, device_id_);
+    Tensor v({batch, NUM_KEY_VALUE_HEADS, seq_len, HEAD_DIM}, v_buf_, false, device_id_);
     tensor_ops::transpose_bshd_to_bhsd(q_normed, q, stream);
     tensor_ops::transpose_bshd_to_bhsd(k_normed, k, stream);
     tensor_ops::transpose_bshd_to_bhsd(v_reshaped, v, stream);
 
     tensor_ops::apply_rotary_pos_emb(q, k, cos, sin, stream);
 
-    Tensor k_repeated({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, device_id_);
-    Tensor v_repeated({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, device_id_);
+    Tensor k_repeated({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, k_repeated_buf_, false, device_id_);
+    Tensor v_repeated({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, v_repeated_buf_, false, device_id_);
     tensor_ops::repeat_kv(k, NUM_KEY_VALUE_GROUPS, k_repeated, stream);
     tensor_ops::repeat_kv(v, NUM_KEY_VALUE_GROUPS, v_repeated, stream);
 
     float scale = 1.0f / std::sqrt((float)HEAD_DIM);
     int batch_heads = static_cast<int>(batch * NUM_ATTENTION_HEADS);
-    Tensor scores({batch, NUM_ATTENTION_HEADS, seq_len, seq_len}, device_id_);
+    Tensor scores({batch, NUM_ATTENTION_HEADS, seq_len, seq_len}, scores_buf_, false, device_id_);
     int qk_threads = static_cast<int>(std::min<size_t>(256, HEAD_DIM));
     dim3 grid_scores(seq_len, seq_len, batch_heads);
     size_t qk_shmem = static_cast<size_t>(qk_threads) * sizeof(float);
@@ -519,10 +582,10 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
         CHECK_CUDA(cudaGetLastError());
     }
 
-    Tensor attn_weights({batch, NUM_ATTENTION_HEADS, seq_len, seq_len}, device_id_);
+    Tensor attn_weights({batch, NUM_ATTENTION_HEADS, seq_len, seq_len}, attn_weights_buf_, false, device_id_);
     tensor_ops::softmax(scores, attn_weights, -1, stream);
 
-    Tensor attn_output({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, device_id_);
+    Tensor attn_output({batch, NUM_ATTENTION_HEADS, seq_len, HEAD_DIM}, attn_output_buf_, false, device_id_);
     int out_threads = static_cast<int>(std::min<size_t>(256, HEAD_DIM));
     dim3 grid_out((HEAD_DIM + out_threads - 1) / out_threads,
                   seq_len,
@@ -532,14 +595,18 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
         batch_heads, static_cast<int>(seq_len), static_cast<int>(HEAD_DIM));
     CHECK_CUDA(cudaGetLastError());
 
-    Tensor attn_transposed({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM}, device_id_);
+    Tensor attn_transposed({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM}, attn_transposed_buf_, false, device_id_);
     tensor_ops::transpose_bshd_to_bhsd(attn_output, attn_transposed, stream);
     Tensor attn_flat = attn_transposed.view({batch * seq_len, hidden_size});
 
-    Tensor output_flat({batch * seq_len, hidden_size}, device_id_);
+    Tensor output_flat({batch * seq_len, hidden_size}, output_flat_buf_, false, device_id_);
     tensor_ops::matmul_transposed(attn_flat, o_proj_, output_flat, stream);
-    output_flat.reshape({batch, seq_len, hidden_size});
-    output = std::move(output_flat);
+    if (output.data() != output_flat.data()) {
+        CHECK_CUDA(cudaMemcpyAsync(output.data(), output_flat.data(),
+                                   batch * seq_len * hidden_size * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    output.reshape({batch, seq_len, hidden_size});
 }
 
 // ShortConv implementation
@@ -570,6 +637,33 @@ ShortConv::ShortConv(int layer_idx, int device_id) : layer_idx_(layer_idx), devi
             out_proj_bias_ = Tensor::load_from_file(ss_out_bias.str(), device_id_);
         }
     }
+
+    size_t tokens = MAX_TOKENS;
+    size_t proj_out_elems = tokens * (3 * HIDDEN_SIZE);
+    size_t channel_elems = tokens * HIDDEN_SIZE;
+    CHECK_CUDA(cudaSetDevice(device_id_));
+    CHECK_CUDA(cudaMalloc(&in_proj_out_buf_, proj_out_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&B_buf_, channel_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&C_buf_, channel_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&x_gate_buf_, channel_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&Bx_buf_, channel_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&conv_out_buf_, channel_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&y_pre_buf_, channel_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&y_pre_transposed_buf_, channel_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&y_flat_buf_, tokens * HIDDEN_SIZE * sizeof(float)));
+}
+
+ShortConv::~ShortConv() {
+    CHECK_CUDA(cudaSetDevice(device_id_));
+    if (in_proj_out_buf_) CHECK_CUDA(cudaFree(in_proj_out_buf_));
+    if (B_buf_) CHECK_CUDA(cudaFree(B_buf_));
+    if (C_buf_) CHECK_CUDA(cudaFree(C_buf_));
+    if (x_gate_buf_) CHECK_CUDA(cudaFree(x_gate_buf_));
+    if (Bx_buf_) CHECK_CUDA(cudaFree(Bx_buf_));
+    if (conv_out_buf_) CHECK_CUDA(cudaFree(conv_out_buf_));
+    if (y_pre_buf_) CHECK_CUDA(cudaFree(y_pre_buf_));
+    if (y_pre_transposed_buf_) CHECK_CUDA(cudaFree(y_pre_transposed_buf_));
+    if (y_flat_buf_) CHECK_CUDA(cudaFree(y_flat_buf_));
 }
 
 void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
@@ -584,7 +678,7 @@ void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
     // in_proj: (batch*seq_len, hidden_size) @ (3*hidden_size, hidden_size)^T -> (batch*seq_len, 3*hidden_size)
-    Tensor in_proj_out({batch * seq_len, 3 * hidden_size}, device_id_);
+    Tensor in_proj_out({batch * seq_len, 3 * hidden_size}, in_proj_out_buf_, false, device_id_);
     tensor_ops::matmul_transposed(x_flat, in_proj_weight_, in_proj_out, stream);
     
     // Add bias if present
@@ -597,9 +691,9 @@ void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
         CHECK_CUDA(cudaGetLastError());
     }
     
-    Tensor B({batch, hidden_size, seq_len}, device_id_);
-    Tensor C({batch, hidden_size, seq_len}, device_id_);
-    Tensor x_gate({batch, hidden_size, seq_len}, device_id_);
+    Tensor B({batch, hidden_size, seq_len}, B_buf_, false, device_id_);
+    Tensor C({batch, hidden_size, seq_len}, C_buf_, false, device_id_);
+    Tensor x_gate({batch, hidden_size, seq_len}, x_gate_buf_, false, device_id_);
 
     size_t total_elems = batch * hidden_size * seq_len;
     int threads = 256;
@@ -615,23 +709,23 @@ void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     CHECK_CUDA(cudaGetLastError());
 
     // Bx = B * x_gate (element-wise)
-    Tensor Bx({batch, hidden_size, seq_len}, device_id_);
+    Tensor Bx({batch, hidden_size, seq_len}, Bx_buf_, false, device_id_);
     tensor_ops::mul(B, x_gate, Bx, stream);
     
     // Apply causal conv1d on Bx (expects: batch, channels, seq_len)
-    Tensor conv_out({batch, hidden_size, seq_len}, device_id_);
+    Tensor conv_out({batch, hidden_size, seq_len}, conv_out_buf_, false, device_id_);
     tensor_ops::causal_conv1d(Bx, conv_weight_, USE_CONV_BIAS ? &conv_bias_ : nullptr, conv_out, stream);
     
     // y_pre = C * conv_out (element-wise)
-    Tensor y_pre({batch, hidden_size, seq_len}, device_id_);
+    Tensor y_pre({batch, hidden_size, seq_len}, y_pre_buf_, false, device_id_);
     tensor_ops::mul(C, conv_out, y_pre, stream);
     
-    Tensor y_pre_transposed({batch, seq_len, hidden_size}, device_id_);
+    Tensor y_pre_transposed({batch, seq_len, hidden_size}, y_pre_transposed_buf_, false, device_id_);
     tensor_ops::transpose_bsh_to_bhs(y_pre, y_pre_transposed, stream);
     
     // out_proj: (batch*seq_len, hidden_size) @ (hidden_size, hidden_size)^T -> (batch*seq_len, hidden_size)
     Tensor y_pre_flat = y_pre_transposed.view({batch * seq_len, hidden_size});
-    Tensor y_flat({batch * seq_len, hidden_size}, device_id_);
+    Tensor y_flat({batch * seq_len, hidden_size}, y_flat_buf_, false, device_id_);
     tensor_ops::matmul_transposed(y_pre_flat, out_proj_weight_, y_flat, stream);
     
     // Add bias if present
@@ -645,8 +739,12 @@ void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     }
     
     // Reshape back to (batch, seq_len, hidden_size)
-    y_flat.reshape({batch, seq_len, hidden_size});
-    y = std::move(y_flat);
+    if (y.data() != y_flat.data()) {
+        CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(),
+                                   batch * seq_len * hidden_size * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+    y.reshape({batch, seq_len, hidden_size});
 }
 
 // DecoderLayer implementation
@@ -679,17 +777,37 @@ DecoderLayer::DecoderLayer(int layer_idx, bool is_attention_layer, int device_id
         ss_w3 << "layers." << layer_idx << ".feed_forward.w3.weight";
         dense_mlp_ = std::make_unique<MLP>(ss_w1.str(), ss_w2.str(), ss_w3.str(), device_id_);
     }
+
+    size_t hidden_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(float);
+    size_t router_bytes = static_cast<size_t>(MAX_TOKENS) * NUM_EXPERTS * sizeof(float);
+    CHECK_CUDA(cudaSetDevice(device_id_));
+    CHECK_CUDA(cudaMalloc(&normed_input_buf_, hidden_bytes));
+    CHECK_CUDA(cudaMalloc(&attn_output_buf_, hidden_bytes));
+    CHECK_CUDA(cudaMalloc(&hidden_states_buf_, hidden_bytes));
+    CHECK_CUDA(cudaMalloc(&normed_hidden_buf_, hidden_bytes));
+    CHECK_CUDA(cudaMalloc(&ffn_output_buf_, hidden_bytes));
+    CHECK_CUDA(cudaMalloc(&router_logits_buf_, router_bytes));
+}
+
+DecoderLayer::~DecoderLayer() {
+    CHECK_CUDA(cudaSetDevice(device_id_));
+    if (normed_input_buf_) CHECK_CUDA(cudaFree(normed_input_buf_));
+    if (attn_output_buf_) CHECK_CUDA(cudaFree(attn_output_buf_));
+    if (hidden_states_buf_) CHECK_CUDA(cudaFree(hidden_states_buf_));
+    if (normed_hidden_buf_) CHECK_CUDA(cudaFree(normed_hidden_buf_));
+    if (ffn_output_buf_) CHECK_CUDA(cudaFree(ffn_output_buf_));
+    if (router_logits_buf_) CHECK_CUDA(cudaFree(router_logits_buf_));
 }
 
 void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                           const Tensor* attention_mask, Tensor& output, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(device_id_));
     // Input norm
-    Tensor normed_input(x.shape(), device_id_);
+    Tensor normed_input(x.shape(), normed_input_buf_, false, device_id_);
     input_layernorm_->forward(x, normed_input, stream);
     
     // Attention or Conv
-    Tensor attn_output(x.shape(), device_id_);
+    Tensor attn_output(x.shape(), attn_output_buf_, false, device_id_);
     if (is_attention_layer_) {
         self_attn_->forward(normed_input, cos, sin, attention_mask, attn_output, stream);
     } else {
@@ -697,18 +815,19 @@ void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin
     }
     
     // Residual connection
-    Tensor hidden_states(x.shape(), device_id_);
+    Tensor hidden_states(x.shape(), hidden_states_buf_, false, device_id_);
     tensor_ops::add(x, attn_output, hidden_states, stream);
     
     // Post attention norm
-    Tensor normed_hidden(x.shape(), device_id_);
+    Tensor normed_hidden(x.shape(), normed_hidden_buf_, false, device_id_);
     post_attention_layernorm_->forward(hidden_states, normed_hidden, stream);
     
     // MoE block or dense MLP
-    Tensor ffn_output;
+    Tensor ffn_output(x.shape(), ffn_output_buf_, false, device_id_);
     if (moe_block_) {
         // MoE layer (layers >= 2)
-        Tensor router_logits;
+        Tensor router_logits({normed_hidden.size(0) * normed_hidden.size(1), NUM_EXPERTS},
+                             router_logits_buf_, false, device_id_);
         moe_block_->forward(normed_hidden, ffn_output, router_logits, stream);
     } else {
         // Dense layer (layers 0-1)
@@ -732,6 +851,7 @@ LFM2Model::LFM2Model(const std::string& model_file, int mpi_rank) {
 
     stage_devices_ = {0, 1, 2, 3};
     initialize_streams();
+    allocate_persistent_buffers();
     load_embeddings();
     load_layers();
     load_output_layers();
@@ -746,6 +866,7 @@ LFM2Model::LFM2Model(const std::string& model_file, int mpi_rank) {
 }
 
 LFM2Model::~LFM2Model() {
+    free_persistent_buffers();
     for (int s = 0; s < kNumStages; ++s) {
         CHECK_CUDA(cudaSetDevice(stage_devices_[s]));
         if (stage_streams_[s]) {
@@ -775,6 +896,70 @@ void LFM2Model::initialize_streams() {
                 }
             }
         }
+    }
+}
+
+void LFM2Model::allocate_persistent_buffers() {
+    size_t cos_bytes = static_cast<size_t>(MAX_SEQ_LEN) * HEAD_DIM * sizeof(float);
+    size_t hidden_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(float);
+    size_t mask_bytes = static_cast<size_t>(MAX_BATCH_SIZE) * MAX_SEQ_LEN * sizeof(float);
+    size_t logits_bytes = static_cast<size_t>(kMicrobatchSize) * VOCAB_SIZE * sizeof(float);
+    size_t ids_bytes = static_cast<size_t>(kMicrobatchSize) * MAX_SEQ_LEN * sizeof(int);
+
+    for (int s = 0; s < kNumStages; ++s) {
+        CHECK_CUDA(cudaSetDevice(stage_devices_[s]));
+        CHECK_CUDA(cudaMalloc(&cos_buf_[s], cos_bytes));
+        CHECK_CUDA(cudaMalloc(&sin_buf_[s], cos_bytes));
+    }
+
+    for (int mb = 0; mb < kMaxMicrobatches; ++mb) {
+        for (int s = 0; s < kNumStages; ++s) {
+            CHECK_CUDA(cudaSetDevice(stage_devices_[s]));
+            for (int buf = 0; buf < 2; ++buf) {
+                CHECK_CUDA(cudaMalloc(&stage_hidden_bufs_[mb][s][buf], hidden_bytes));
+            }
+            CHECK_CUDA(cudaMalloc(&stage_mask_bufs_[mb][s], mask_bytes));
+        }
+        CHECK_CUDA(cudaSetDevice(stage_devices_[kNumStages - 1]));
+        CHECK_CUDA(cudaMalloc(&logits_bufs_[mb], logits_bytes));
+    }
+
+    CHECK_CUDA(cudaSetDevice(stage_devices_[0]));
+    CHECK_CUDA(cudaMalloc(&ids_dev_, ids_bytes));
+}
+
+void LFM2Model::free_persistent_buffers() {
+    for (int s = 0; s < kNumStages; ++s) {
+        CHECK_CUDA(cudaSetDevice(stage_devices_[s]));
+        if (cos_buf_[s]) { CHECK_CUDA(cudaFree(cos_buf_[s])); cos_buf_[s] = nullptr; }
+        if (sin_buf_[s]) { CHECK_CUDA(cudaFree(sin_buf_[s])); sin_buf_[s] = nullptr; }
+    }
+
+    for (int mb = 0; mb < kMaxMicrobatches; ++mb) {
+        for (int s = 0; s < kNumStages; ++s) {
+            CHECK_CUDA(cudaSetDevice(stage_devices_[s]));
+            for (int buf = 0; buf < 2; ++buf) {
+                if (stage_hidden_bufs_[mb][s][buf]) {
+                    CHECK_CUDA(cudaFree(stage_hidden_bufs_[mb][s][buf]));
+                    stage_hidden_bufs_[mb][s][buf] = nullptr;
+                }
+            }
+            if (stage_mask_bufs_[mb][s]) {
+                CHECK_CUDA(cudaFree(stage_mask_bufs_[mb][s]));
+                stage_mask_bufs_[mb][s] = nullptr;
+            }
+        }
+        CHECK_CUDA(cudaSetDevice(stage_devices_[kNumStages - 1]));
+        if (logits_bufs_[mb]) {
+            CHECK_CUDA(cudaFree(logits_bufs_[mb]));
+            logits_bufs_[mb] = nullptr;
+        }
+    }
+
+    if (ids_dev_) {
+        CHECK_CUDA(cudaSetDevice(stage_devices_[0]));
+        CHECK_CUDA(cudaFree(ids_dev_));
+        ids_dev_ = nullptr;
     }
 }
 
@@ -830,8 +1015,16 @@ void LFM2Model::forward(const int* input_ids_host,
                         int num_samples, size_t seq_len) {
     if (num_samples <= 0) return;
 
-    const int microbatch_size = 2;
+    CHECK_CUDA(cudaSetDevice(stage_devices_[0]));
+    size_t free_before = 0, total_before = 0;
+    CHECK_CUDA(cudaMemGetInfo(&free_before, &total_before));
+
+    const int microbatch_size = kMicrobatchSize;
     const int num_microbatches = num_samples / microbatch_size;
+    if (num_microbatches > kMaxMicrobatches) {
+        fprintf(stderr, "Requested microbatches exceed preallocated buffers\n");
+        exit(EXIT_FAILURE);
+    }
 
     std::array<size_t, kNumStages> stage_start{};
     std::array<size_t, kNumStages> stage_end{};
@@ -840,13 +1033,11 @@ void LFM2Model::forward(const int* input_ids_host,
         stage_end[s] = (s == kNumStages - 1) ? NUM_HIDDEN_LAYERS : stage_start[s] + kLayersPerStage;
     }
 
-    std::array<Tensor, kNumStages> cos;
-    std::array<Tensor, kNumStages> sin;
     for (int s = 0; s < kNumStages; ++s) {
         CHECK_CUDA(cudaSetDevice(stage_devices_[s]));
-        cos[s] = Tensor({seq_len, HEAD_DIM}, stage_devices_[s]);
-        sin[s] = Tensor({seq_len, HEAD_DIM}, stage_devices_[s]);
-        rotary_embeds_[s]->forward(seq_len, cos[s], sin[s], stage_streams_[s]);
+        Tensor cos_view({seq_len, HEAD_DIM}, cos_buf_[s], false, stage_devices_[s]);
+        Tensor sin_view({seq_len, HEAD_DIM}, sin_buf_[s], false, stage_devices_[s]);
+        rotary_embeds_[s]->forward(seq_len, cos_view, sin_view, stage_streams_[s]);
     }
 
     std::vector<int> microbatch_actual(num_microbatches);
@@ -854,9 +1045,6 @@ void LFM2Model::forward(const int* input_ids_host,
         int remaining = num_samples - mb * microbatch_size;
         microbatch_actual[mb] = remaining > microbatch_size ? microbatch_size : remaining;
     }
-
-    std::vector<std::array<Tensor, kNumStages>> activations(num_microbatches);
-    std::vector<std::array<Tensor, kNumStages>> attn_masks(num_microbatches);
 
     std::vector<std::array<cudaEvent_t, kNumStages>> mb_events(num_microbatches);
     for (int mb = 0; mb < num_microbatches; ++mb) {
@@ -866,10 +1054,7 @@ void LFM2Model::forward(const int* input_ids_host,
         }
     }
 
-    CHECK_CUDA(cudaSetDevice(stage_devices_[0]));
-    int* ids_dev = nullptr;
-    CHECK_CUDA(cudaMalloc(&ids_dev, static_cast<size_t>(microbatch_size) * seq_len * sizeof(int)));
-
+    std::array<std::array<int, kNumStages>, kMaxMicrobatches> active_idx{};
     for (int t = 0; t < num_microbatches + kNumStages - 1; ++t) {
         for (int stage = 0; stage < kNumStages; ++stage) {
             int mb = t - stage;
@@ -880,68 +1065,89 @@ void LFM2Model::forward(const int* input_ids_host,
             int device_id = stage_devices_[stage];
             CHECK_CUDA(cudaSetDevice(device_id));
 
+            Tensor cos_view({seq_len, HEAD_DIM}, cos_buf_[stage], false, device_id);
+            Tensor sin_view({seq_len, HEAD_DIM}, sin_buf_[stage], false, device_id);
+            Tensor mask_view({static_cast<size_t>(batch), seq_len}, stage_mask_bufs_[mb][stage], false, device_id);
+
             if (stage == 0) {
                 const int* host_ptr = input_ids_host + static_cast<size_t>(mb) * microbatch_size * seq_len;
                 size_t copy_elems = static_cast<size_t>(batch) * seq_len;
-                CHECK_CUDA(cudaMemcpyAsync(ids_dev, host_ptr,
+                CHECK_CUDA(cudaMemcpyAsync(ids_dev_, host_ptr,
                                            copy_elems * sizeof(int),
                                            cudaMemcpyHostToDevice, stream));
 
-                Tensor mask({static_cast<size_t>(batch), seq_len}, device_id);
                 int mask_blocks = (batch * static_cast<int>(seq_len) + BLOCK - 1) / BLOCK;
                 build_attention_mask_kernel<<<mask_blocks, BLOCK, 0, stream>>>(
-                    ids_dev, mask.data(), batch, static_cast<int>(seq_len));
+                    ids_dev_, mask_view.data(), batch, static_cast<int>(seq_len));
                 CHECK_CUDA(cudaGetLastError());
 
-                Tensor hidden({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE}, device_id);
+                Tensor stage_input({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE},
+                                   stage_hidden_bufs_[mb][stage][0], false, device_id);
                 int tokens_per_sample = static_cast<int>(seq_len);
                 int hidden_per_token = static_cast<int>(HIDDEN_SIZE);
                 int blocks = static_cast<int>(((size_t)tokens_per_sample * hidden_per_token + BLOCK - 1) / BLOCK);
                 for (int b = 0; b < batch; ++b) {
-                    const int* ids_ptr = ids_dev + static_cast<size_t>(b) * seq_len;
-                    float* out_ptr = hidden.data() + static_cast<size_t>(b) * seq_len * HIDDEN_SIZE;
+                    const int* ids_ptr = ids_dev_ + static_cast<size_t>(b) * seq_len;
+                    float* out_ptr = stage_input.data() + static_cast<size_t>(b) * seq_len * HIDDEN_SIZE;
                     embedding_lookup_kernel<<<blocks, BLOCK, 0, stream>>>(
                         ids_ptr, embed_tokens_.data(), out_ptr,
                         tokens_per_sample, hidden_per_token);
                     CHECK_CUDA(cudaGetLastError());
                 }
 
-                Tensor stage_output = std::move(hidden);
-                attn_masks[mb][stage] = std::move(mask);
-                const Tensor* mask_ptr = &attn_masks[mb][stage];
+                int work_idx = 0;
+                const Tensor* mask_ptr = &mask_view;
                 for (size_t i = stage_start[stage]; i < stage_end[stage]; ++i) {
-                    Tensor tmp(stage_output.shape(), device_id);
-                    layers_[i]->forward(stage_output, cos[stage], sin[stage], mask_ptr, tmp, stream);
-                    stage_output = std::move(tmp);
+                    Tensor in_view({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE},
+                                   stage_hidden_bufs_[mb][stage][work_idx], false, device_id);
+                    int out_idx = work_idx ^ 1;
+                    Tensor out_view({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE},
+                                    stage_hidden_bufs_[mb][stage][out_idx], false, device_id);
+                    layers_[i]->forward(in_view, cos_view, sin_view, mask_ptr, out_view, stream);
+                    work_idx = out_idx;
                 }
 
-                activations[mb][stage] = std::move(stage_output);
+                active_idx[mb][stage] = work_idx;
                 CHECK_CUDA(cudaEventRecord(mb_events[mb][stage], stream));
             } else {
                 CHECK_CUDA(cudaStreamWaitEvent(stream, mb_events[mb][stage - 1], 0));
 
-                const Tensor& prev = activations[mb][stage - 1];
-                Tensor current(prev.shape(), device_id);
-                tensor_copy_peer(current, prev, stream);
+                int prev_idx = active_idx[mb][stage - 1];
+                Tensor prev_view({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE},
+                                 stage_hidden_bufs_[mb][stage - 1][prev_idx], false,
+                                 stage_devices_[stage - 1]);
+                Tensor stage_input({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE},
+                                   stage_hidden_bufs_[mb][stage][0], false, device_id);
+                tensor_copy_peer(stage_input, prev_view, stream);
 
-                const Tensor& prev_mask = attn_masks[mb][stage - 1];
-                Tensor current_mask(prev_mask.shape(), device_id);
-                tensor_copy_peer(current_mask, prev_mask, stream);
-                attn_masks[mb][stage] = std::move(current_mask);
-                const Tensor* mask_ptr = &attn_masks[mb][stage];
+                Tensor prev_mask({static_cast<size_t>(batch), seq_len}, stage_mask_bufs_[mb][stage - 1],
+                                 false, stage_devices_[stage - 1]);
+                tensor_copy_peer(mask_view, prev_mask, stream);
+                const Tensor* mask_ptr = &mask_view;
 
-                Tensor stage_output = std::move(current);
+                int work_idx = 0;
                 for (size_t i = stage_start[stage]; i < stage_end[stage]; ++i) {
-                    Tensor tmp(stage_output.shape(), device_id);
-                    layers_[i]->forward(stage_output, cos[stage], sin[stage], mask_ptr, tmp, stream);
-                    stage_output = std::move(tmp);
+                    Tensor in_view({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE},
+                                   stage_hidden_bufs_[mb][stage][work_idx], false, device_id);
+                    int out_idx = work_idx ^ 1;
+                    Tensor out_view({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE},
+                                    stage_hidden_bufs_[mb][stage][out_idx], false, device_id);
+                    layers_[i]->forward(in_view, cos_view, sin_view, mask_ptr, out_view, stream);
+                    work_idx = out_idx;
                 }
 
-                if (stage == kNumStages - 1) {
-                    Tensor normed_output({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE}, device_id);
-                    norm_->forward(stage_output, normed_output, stream);
+                active_idx[mb][stage] = work_idx;
 
-                    Tensor last_hidden({static_cast<size_t>(batch), HIDDEN_SIZE}, device_id);
+                if (stage == kNumStages - 1) {
+                    Tensor stage_out({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE},
+                                     stage_hidden_bufs_[mb][stage][work_idx], false, device_id);
+                    int norm_idx = work_idx ^ 1;
+                    Tensor normed_output({static_cast<size_t>(batch), seq_len, HIDDEN_SIZE},
+                                         stage_hidden_bufs_[mb][stage][norm_idx], false, device_id);
+                    norm_->forward(stage_out, normed_output, stream);
+
+                    Tensor last_hidden({static_cast<size_t>(batch), HIDDEN_SIZE},
+                                       stage_hidden_bufs_[mb][stage][work_idx], false, device_id);
                     for (int b = 0; b < batch; ++b) {
                         const float* src = normed_output.data() +
                                            ((static_cast<size_t>(b) * seq_len + (seq_len - 1)) * HIDDEN_SIZE);
@@ -950,7 +1156,8 @@ void LFM2Model::forward(const int* input_ids_host,
                                                    cudaMemcpyDeviceToDevice, stream));
                     }
 
-                    Tensor logits_dev({static_cast<size_t>(batch), VOCAB_SIZE}, device_id);
+                    Tensor logits_dev({static_cast<size_t>(batch), VOCAB_SIZE},
+                                      logits_bufs_[mb], false, device_id);
                     tensor_ops::matmul_transposed(last_hidden, lm_head_, logits_dev, stream);
 
                     size_t host_offset = static_cast<size_t>(mb * microbatch_size) * VOCAB_SIZE;
@@ -959,7 +1166,6 @@ void LFM2Model::forward(const int* input_ids_host,
                                                cudaMemcpyDeviceToHost, stream));
                 }
 
-                activations[mb][stage] = std::move(stage_output);
                 CHECK_CUDA(cudaEventRecord(mb_events[mb][stage], stream));
             }
         }
@@ -975,6 +1181,12 @@ void LFM2Model::forward(const int* input_ids_host,
         }
     }
 
+    size_t free_after = 0, total_after = 0;
     CHECK_CUDA(cudaSetDevice(stage_devices_[0]));
-    if (ids_dev) CHECK_CUDA(cudaFree(ids_dev));
+    CHECK_CUDA(cudaMemGetInfo(&free_after, &total_after));
+    if (free_before != free_after) {
+        fprintf(stderr, "Forward allocation check failed: free memory changed from %zu to %zu\n",
+                free_before, free_after);
+        exit(EXIT_FAILURE);
+    }
 }

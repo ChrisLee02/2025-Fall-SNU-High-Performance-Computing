@@ -81,15 +81,17 @@ Tensor ModelLoader::load_tensor(const std::string& name, int device_id) {
     }
     
     file.seekg(info.offset);
-    std::vector<float> host_buf(info.size / sizeof(float));
-    file.read(reinterpret_cast<char*>(host_buf.data()), info.size);
-    
+
+    float* host_buf = nullptr;
+    CHECK_CUDA(cudaMallocHost(&host_buf, info.size));
+    file.read(reinterpret_cast<char*>(host_buf), info.size);
     file.close();
     
     CHECK_CUDA(cudaSetDevice(device_id));
-    CHECK_CUDA(cudaMemcpyAsync(tensor.data(), host_buf.data(), info.size,
+    CHECK_CUDA(cudaMemcpyAsync(tensor.data(), host_buf, info.size,
                                cudaMemcpyHostToDevice, 0));
     CHECK_CUDA(cudaStreamSynchronize(0));
+    CHECK_CUDA(cudaFreeHost(host_buf));
     
     return tensor;
 }

@@ -12,6 +12,11 @@
 // Global model loader (defined in model.cu)
 extern std::unique_ptr<ModelLoader> g_model_loader;
 
+// Maximum capacities used for persistent buffers
+constexpr int MAX_BATCH_SIZE = 32;
+constexpr int MAX_SEQ_LEN = 16;
+constexpr int MAX_TOKENS = MAX_BATCH_SIZE * MAX_SEQ_LEN; // 512
+
 class LFM2Model {
 public:
     LFM2Model(const std::string& model_file, int mpi_rank);
@@ -23,6 +28,8 @@ public:
 private:
     static constexpr int kNumStages = 4;
     static constexpr int kLayersPerStage = NUM_HIDDEN_LAYERS / kNumStages;
+    static constexpr int kMicrobatchSize = 2;
+    static constexpr int kMaxMicrobatches = MAX_BATCH_SIZE / kMicrobatchSize;
 
     std::array<int, kNumStages> stage_devices_;
     std::array<cudaStream_t, kNumStages> stage_streams_{};
@@ -45,6 +52,14 @@ private:
     
     // RoPE
     std::array<std::unique_ptr<RotaryEmbedding>, kNumStages> rotary_embeds_;
+
+    // Persistent stage buffers
+    std::array<float*, kNumStages> cos_buf_{};
+    std::array<float*, kNumStages> sin_buf_{};
+    std::array<std::array<std::array<float*, 2>, kNumStages>, kMaxMicrobatches> stage_hidden_bufs_{};
+    std::array<std::array<float*, kNumStages>, kMaxMicrobatches> stage_mask_bufs_{};
+    std::array<float*, kMaxMicrobatches> logits_bufs_{};
+    int* ids_dev_ = nullptr;
     
     // Helper functions
     void load_embeddings();
@@ -52,4 +67,6 @@ private:
     void load_output_layers();
     int layer_to_stage(int layer_idx) const { return layer_idx / kLayersPerStage; }
     void initialize_streams();
+    void allocate_persistent_buffers();
+    void free_persistent_buffers();
 };

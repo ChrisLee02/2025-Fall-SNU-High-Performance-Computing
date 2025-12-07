@@ -208,10 +208,17 @@ int main(int argc, char* argv[]) {
     model.forward(inputs, outputs, node_samples, seq_length);
     MPI_Barrier(MPI_COMM_WORLD);
 
-    // todo: model.forward에서 마이크로배치 단위로 Isend하도록 바꿔야 함.
-    MPI_Gather(outputs, node_samples * VOCAB_SIZE, MPI_FLOAT,
-               outputs, node_samples * VOCAB_SIZE, MPI_FLOAT,
-               0, MPI_COMM_WORLD);
+    // Gather results to rank 0
+    const int send_count = node_samples * VOCAB_SIZE;
+    if (mpi_rank == 0) {
+        MPI_Gather(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
+                   outputs, send_count, MPI_FLOAT,
+                   0, MPI_COMM_WORLD);
+    } else {
+        MPI_Gather(outputs, send_count, MPI_FLOAT,
+                   nullptr, 0, MPI_DATATYPE_NULL,
+                   0, MPI_COMM_WORLD);
+    }
 
     if (mpi_rank == 0) {
         et = get_time();
@@ -335,9 +342,9 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        // Free pinned memory
-        CHECK_CUDA(cudaFreeHost(inputs));
-        CHECK_CUDA(cudaFreeHost(outputs));
+    // Free pinned memory on all ranks
+    CHECK_CUDA(cudaFreeHost(inputs));
+    CHECK_CUDA(cudaFreeHost(outputs));
     }
 
     /* MPI Finalization */

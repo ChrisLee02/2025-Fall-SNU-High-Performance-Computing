@@ -34,6 +34,7 @@ private:
 class MLP {
 public:
     MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file, int device_id);
+    ~MLP();
     void forward(const Tensor& x, Tensor& y, cudaStream_t stream);
     
     const Tensor& w1() const { return w1_; }
@@ -45,6 +46,11 @@ private:
     Tensor w1_;  // up projection
     Tensor w3_;  // gate projection
     Tensor w2_;  // down projection
+    float* gate_buf_ = nullptr;
+    float* gate_silu_buf_ = nullptr;
+    float* up_buf_ = nullptr;
+    float* hidden_buf_ = nullptr;
+    float* y_flat_buf_ = nullptr;
 };
 
 // Sparse MoE Block
@@ -55,9 +61,6 @@ public:
     void forward(const Tensor& x, Tensor& y, Tensor& router_logits, cudaStream_t stream);
     
 private:
-    void ensure_topk_capacity(size_t num_tokens, cudaStream_t stream);
-    void ensure_gate_capacity(size_t topk_total, size_t expert_hidden_size, cudaStream_t stream);
-
     int device_id_;
     Tensor gate_;  // router
     std::vector<MLP> experts_;
@@ -65,17 +68,18 @@ private:
     float** w1_ptrs_ = nullptr;
     float** w2_ptrs_ = nullptr;
     float** w3_ptrs_ = nullptr;
+    float* router_logits_buf_ = nullptr;
     int* topk_idx_buf_ = nullptr;
     float* topk_weight_buf_ = nullptr;
     float* gate_out_buf_ = nullptr;
-    size_t topk_capacity_ = 0;
-    size_t gate_capacity_ = 0;
+    float* y_flat_buf_ = nullptr;
 };
 
 // Multi-Head Attention
 class Attention {
 public:
     Attention(int layer_idx, int device_id);
+    ~Attention();
     void forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                  const Tensor* attention_mask, Tensor& output, cudaStream_t stream);
     
@@ -88,12 +92,28 @@ private:
     std::unique_ptr<RMSNorm> q_layernorm_;
     std::unique_ptr<RMSNorm> k_layernorm_;
     int layer_idx_;
+    float* q_proj_out_buf_ = nullptr;
+    float* k_proj_out_buf_ = nullptr;
+    float* v_proj_out_buf_ = nullptr;
+    float* q_normed_buf_ = nullptr;
+    float* k_normed_buf_ = nullptr;
+    float* q_buf_ = nullptr;
+    float* k_buf_ = nullptr;
+    float* v_buf_ = nullptr;
+    float* k_repeated_buf_ = nullptr;
+    float* v_repeated_buf_ = nullptr;
+    float* scores_buf_ = nullptr;
+    float* attn_weights_buf_ = nullptr;
+    float* attn_output_buf_ = nullptr;
+    float* attn_transposed_buf_ = nullptr;
+    float* output_flat_buf_ = nullptr;
 };
 
 // Short Convolution (Mamba-style)
 class ShortConv {
 public:
     ShortConv(int layer_idx, int device_id);
+    ~ShortConv();
     void forward(const Tensor& x, Tensor& y, cudaStream_t stream);
     
 private:
@@ -105,12 +125,22 @@ private:
     Tensor out_proj_weight_;
     Tensor out_proj_bias_;
     int layer_idx_;
+    float* in_proj_out_buf_ = nullptr;
+    float* B_buf_ = nullptr;
+    float* C_buf_ = nullptr;
+    float* x_gate_buf_ = nullptr;
+    float* Bx_buf_ = nullptr;
+    float* conv_out_buf_ = nullptr;
+    float* y_pre_buf_ = nullptr;
+    float* y_pre_transposed_buf_ = nullptr;
+    float* y_flat_buf_ = nullptr;
 };
 
 // Decoder Layer
 class DecoderLayer {
 public:
     DecoderLayer(int layer_idx, bool is_attention_layer, int device_id);
+    ~DecoderLayer();
     void forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                  const Tensor* attention_mask, Tensor& output, cudaStream_t stream);
     
@@ -133,4 +163,10 @@ private:
     // Either MoE block (layers >= 2) or dense MLP (layers 0-1)
     std::unique_ptr<SparseMoeBlock> moe_block_;
     std::unique_ptr<MLP> dense_mlp_;
+    float* normed_input_buf_ = nullptr;
+    float* attn_output_buf_ = nullptr;
+    float* hidden_states_buf_ = nullptr;
+    float* normed_hidden_buf_ = nullptr;
+    float* ffn_output_buf_ = nullptr;
+    float* router_logits_buf_ = nullptr;
 };

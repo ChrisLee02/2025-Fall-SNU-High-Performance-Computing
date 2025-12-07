@@ -667,9 +667,6 @@ void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias, Te
     size_t seq_len = x.size(2);
     size_t kernel_size = weight.size(2);
     
-    if (y.size() == 0) {
-        y = Tensor({batch, channels, seq_len});
-    }
     int threads = 256;
     dim3 blocks((seq_len + threads - 1) / threads, channels, batch);
     const float* bias_ptr = (bias && bias->size() > 0) ? bias->data() : nullptr;
