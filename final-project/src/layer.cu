@@ -416,12 +416,49 @@ sgemm_adaptive_unified(const float* __restrict__ A,
     int global_c_row = by * TILE_M + ty * THREAD_M;
     int global_c_col = bx * TILE_N + tx * THREAD_N;
 
+    // THREAD_N은 4 또는 8이어야 함 (float4 최적화를 위해)
+    // 현재 Best Setting인 THREAD_N = 4에 최적화됨
+    
     #pragma unroll
     for (int i = 0; i < THREAD_M; ++i) {
-        #pragma unroll
-        for (int j = 0; j < THREAD_N; ++j) {
-            if (global_c_row + i < M && global_c_col + j < N) {
-                C[(global_c_row + i) * N + (global_c_col + j)] = accum[i][j];
+        int current_row = global_c_row + i;
+        
+        if (current_row < M) {
+            // C 행렬의 해당 행 시작 포인터
+            float* C_row_ptr = C + current_row * N;
+            int current_col = global_c_col;
+
+            // THREAD_N 단위로 처리.
+            // THREAD_N=4 이면 float4 1방, 8이면 2방.
+            
+            // Boundary Check (Safe Guard)
+            if (current_col + 3 < N) {
+                // accum[i][0~3]을 float4로 묶음
+                float4 result_vec;
+                result_vec.x = accum[i][0];
+                result_vec.y = accum[i][1];
+                result_vec.z = accum[i][2];
+                result_vec.w = accum[i][3];
+                
+                // 벡터 스토어 (가장 중요!)
+                *reinterpret_cast<float4*>(&C_row_ptr[current_col]) = result_vec;
+                
+                // 만약 THREAD_N이 8이라면 나머지 4개도 처리 (Best Setting인 4에서는 실행 안됨)
+                if (THREAD_N == 8 && current_col + 7 < N) {
+                    float4 result_vec2;
+                    result_vec2.x = accum[i][4];
+                    result_vec2.y = accum[i][5];
+                    result_vec2.z = accum[i][6];
+                    result_vec2.w = accum[i][7];
+                    *reinterpret_cast<float4*>(&C_row_ptr[current_col + 4]) = result_vec2;
+                }
+            } else {
+                // Fallback (N이 4의 배수가 아닐 때 등) - 기존 방식
+                for (int j = 0; j < THREAD_N; ++j) {
+                     if (current_col + j < N) {
+                         C_row_ptr[current_col + j] = accum[i][j];
+                     }
+                }
             }
         }
     }
@@ -582,14 +619,50 @@ sgemm_grouped_adaptive(const float* __restrict__ A_packed,
 
     int global_c_row = by * TILE_M + ty * THREAD_M;
     int global_c_col = bx * TILE_N + tx * THREAD_N;
-    float* C_ptr = C_packed + (size_t)offset * N;
+    
+    // 이 Expert의 C 행렬 시작 지점
+    float* C_expert_base = C_packed + (size_t)offset * N;
 
     #pragma unroll
     for (int i = 0; i < THREAD_M; ++i) {
-        #pragma unroll
-        for (int j = 0; j < THREAD_N; ++j) {
-            if (global_c_row + i < M_e && global_c_col + j < N) {
-                C_ptr[(global_c_row + i) * N + (global_c_col + j)] = accum[i][j];
+        int current_row = global_c_row + i;
+
+        // 1. 행(Row) 유효성 검사: M 대신 M_e 사용
+        if (current_row < M_e) {
+            
+            // 현재 행의 시작 포인터 계산
+            float* C_row_ptr = C_expert_base + (size_t)current_row * N;
+            int current_col = global_c_col;
+
+            // 2. 열(Column) Vectorized 쓰기 시도 (N 범위 체크)
+            // THREAD_N=4 설정에 최적화됨
+            if (current_col + 3 < N) {
+                float4 result_vec;
+                result_vec.x = accum[i][0];
+                result_vec.y = accum[i][1];
+                result_vec.z = accum[i][2];
+                result_vec.w = accum[i][3];
+
+                // float4 단위로 한 번에 쓰기 (메모리 대역폭 효율 4배)
+                *reinterpret_cast<float4*>(&C_row_ptr[current_col]) = result_vec;
+
+                // THREAD_N이 8인 경우 추가 처리 (현재 설정 4에서는 실행 안 됨)
+                if (THREAD_N == 8 && current_col + 7 < N) {
+                    float4 result_vec2;
+                    result_vec2.x = accum[i][4];
+                    result_vec2.y = accum[i][5];
+                    result_vec2.z = accum[i][6];
+                    result_vec2.w = accum[i][7];
+                    *reinterpret_cast<float4*>(&C_row_ptr[current_col + 4]) = result_vec2;
+                }
+            } 
+            // 3. Fallback: N이 4의 배수가 아니거나 경계선일 때 (기존 방식)
+            else {
+                for (int j = 0; j < THREAD_N; ++j) {
+                    if (current_col + j < N) {
+                        C_row_ptr[current_col + j] = accum[i][j];
+                    }
+                }
             }
         }
     }
