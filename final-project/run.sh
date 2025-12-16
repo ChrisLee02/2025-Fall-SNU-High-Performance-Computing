@@ -9,4 +9,4 @@ salloc -N $NODES  --nodelist=a00,a01,a02,a03  --partition class1 --exclusive --g
 	      --trace=cuda,mpi,osrt \
 	      --cudabacktrace=all \
 	      -o nsys_%h_%p \
-		./main $@ -n 1024
+		./main $@ -n 1024 -w

@@ -180,10 +180,27 @@ int main(int argc, char* argv[]) {
     LFM2Model model(model_file, mpi_rank);
 
     /* Warm-up */
-    if (run_warmup && mpi_rank == 0) {
-        fprintf(stdout, "Warming up...");
-        // do nothing for now
-        fprintf(stdout, "Done!\n\n");
+    if (run_warmup) {
+        if(mpi_rank == 0) {
+            fprintf(stdout, "Warming up...");
+        }
+
+        MPI_Barrier(MPI_COMM_WORLD);
+
+        for (int i = 0; i < 2; ++i) {
+            model.forward(inputs, outputs, node_samples, seq_length);
+        }
+
+        for (int d = 0; d < 4; ++d) {
+            cudaSetDevice(d);
+            cudaDeviceSynchronize();
+        }
+
+        MPI_Barrier(MPI_COMM_WORLD);
+        
+        if(mpi_rank == 0) {
+            fprintf(stdout, "Done!\n\n");
+        }
     }
 
     ////////////////////////////////////////////////////////////////////
