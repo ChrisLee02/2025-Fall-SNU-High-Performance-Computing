@@ -100,6 +100,15 @@ void tensor_copy_peer(Tensor& dst, const Tensor& src, cudaStream_t stream = 0);
 // Tensor operations
 namespace tensor_ops {
     // Matrix operations
+    void grouped_matmul_transposed(const float* A_packed,
+                                             float** B_ptrs,
+                                             float* C_packed,
+                                             const int* expert_offsets,
+                                             const int* expert_counts,
+                                             int topk_total,
+                                             int K,
+                                             int N,
+                                             cudaStream_t stream);
     void matmul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0);
     void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0); // c = a @ b^T
     

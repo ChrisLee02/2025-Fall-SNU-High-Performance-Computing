@@ -98,13 +98,12 @@ public:
     
 private:
     int device_id_;
-    Tensor q_proj_;
-    Tensor k_proj_;
-    Tensor v_proj_;
+    Tensor qkv_proj_;
     Tensor o_proj_;
     std::unique_ptr<RMSNorm> q_layernorm_;
     std::unique_ptr<RMSNorm> k_layernorm_;
     int layer_idx_;
+    float* qkv_proj_out_buf_ = nullptr;
     float* q_proj_out_buf_ = nullptr;
     float* k_proj_out_buf_ = nullptr;
     float* v_proj_out_buf_ = nullptr;

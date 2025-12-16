@@ -15,11 +15,7 @@
 namespace {
 
 constexpr int BLOCK = 256;
-constexpr int TILE_SIZE = 64;
-constexpr int MICRO_TILE_M = 8;
-constexpr int MICRO_TILE_N = 4;
-constexpr int THREADS_PER_BLOCK_Y = (TILE_SIZE / MICRO_TILE_M);
-constexpr int THREADS_PER_BLOCK_X = (TILE_SIZE / MICRO_TILE_N);
+
 __global__ void add_bias_kernel(float* data, const float* bias, size_t rows, size_t cols) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     size_t total = rows * cols;
@@ -258,141 +254,6 @@ __global__ void scatter_reduce_kernel(
     y_flat[token * hidden_size + h] = acc;
 }
 
-
-
-__global__ void sgemm_BT_grouped_kernel(const float* __restrict__ A_packed,
-                                        float** __restrict__ B_ptrs,
-                                        float* __restrict__ C_packed,
-                                        const int* __restrict__ expert_offsets,
-                                        const int* __restrict__ expert_counts,
-                                        int K, int N) {
-    __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
-    __shared__ float B_Tile[TILE_SIZE][TILE_SIZE];
-
-    int expert = blockIdx.z;
-    if (expert >= NUM_EXPERTS) return;
-    int M_e = expert_counts[expert];
-    if (M_e <= 0) return;
-
-    const int block_global_row_base = blockIdx.y * TILE_SIZE;
-    if (block_global_row_base >= M_e) return;
-
-    const int block_global_col_base = blockIdx.x * TILE_SIZE;
-
-    const int thread_tile_row_base = threadIdx.y * MICRO_TILE_M;
-    const int thread_tile_col_base = threadIdx.x * MICRO_TILE_N;
-    const int thread_global_row_base = block_global_row_base + thread_tile_row_base;
-    const int thread_global_col_base = block_global_col_base + thread_tile_col_base;
-
-    int base = expert_offsets[expert];
-    const float* A = A_packed + static_cast<size_t>(base) * K;
-    float* C = C_packed + static_cast<size_t>(base) * N;
-    const float* B = B_ptrs[expert];
-
-    float accum[MICRO_TILE_M][MICRO_TILE_N];
-#pragma unroll
-    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-#pragma unroll
-        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-            accum[mi][ni] = 0.0f;
-        }
-    }
-
-    const int K_tiled_num = (K + TILE_SIZE - 1) / TILE_SIZE;
-
-    for (int K_tile_idx = 0; K_tile_idx < K_tiled_num; ++K_tile_idx) {
-        const int k_tile_base = K_tile_idx * TILE_SIZE;
-
-        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
-            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
-                int global_row = thread_global_row_base + mtile_row_offset;
-                int tile_row = thread_tile_row_base + mtile_row_offset;
-                int global_vec_col = k_tile_base + tile_vec_col;
-
-                if (global_row < M_e && global_vec_col + 3 < K) {
-                    const float4* srcA = reinterpret_cast<const float4*>(&A[global_row * K + global_vec_col]);
-                    float4* dstA = reinterpret_cast<float4*>(&A_Tile[tile_row][tile_vec_col]);
-                    *dstA = *srcA;
-                } else {
-#pragma unroll
-                    for (int lane = 0; lane < 4; ++lane) {
-                        int global_col = global_vec_col + lane;
-                        int tile_col = tile_vec_col + lane;
-                        A_Tile[tile_row][tile_col] = (global_row < M_e && global_col < K)
-                                                         ? A[global_row * K + global_col]
-                                                         : 0.0f;
-                    }
-                }
-            }
-        }
-
-        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
-            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
-                
-                int tile_n_idx = thread_tile_row_base + mtile_row_offset;
-                int tile_k_idx = tile_vec_col;
-
-                int global_n_idx = block_global_col_base + tile_n_idx;
-                int global_k_idx = k_tile_base + tile_k_idx;
-
-                float4 val = {0.0f, 0.0f, 0.0f, 0.0f};
-
-                if (global_n_idx < N && global_k_idx + 3 < K) {
-                    val = *reinterpret_cast<const float4*>(&B[global_n_idx * K + global_k_idx]);
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        int cur_k = global_k_idx + i;
-                        if (global_n_idx < N && cur_k < K) {
-                            reinterpret_cast<float*>(&val)[i] = B[global_n_idx * K + cur_k];
-                        }
-                    }
-                }
-
-                B_Tile[tile_k_idx + 0][tile_n_idx] = val.x;
-                B_Tile[tile_k_idx + 1][tile_n_idx] = val.y;
-                B_Tile[tile_k_idx + 2][tile_n_idx] = val.z;
-                B_Tile[tile_k_idx + 3][tile_n_idx] = val.w;
-            }
-        }
-
-        __syncthreads();
-
-#pragma unroll
-        for (int k = 0; k < TILE_SIZE; ++k) {
-            float bFrag[MICRO_TILE_N];
-#pragma unroll
-            for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-                bFrag[ni] = B_Tile[k][thread_tile_col_base + ni];
-            }
-
-#pragma unroll
-            for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-                float aVal = A_Tile[thread_tile_row_base + mi][k];
-#pragma unroll
-                for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-                    accum[mi][ni] += aVal * bFrag[ni];
-                }
-            }
-        }
-
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-        int globalRow = thread_global_row_base + mi;
-        if (globalRow >= M_e) continue;
-#pragma unroll
-        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-            int globalCol = thread_global_col_base + ni;
-            if (globalCol < N) {
-                C[globalRow * N + globalCol] = accum[mi][ni];
-            }
-        }
-    }
-}
-
 __global__ void split_and_transpose_kernel(const float* __restrict__ in,
                                            float* __restrict__ b_out,
                                            float* __restrict__ c_out,
@@ -415,31 +276,6 @@ __global__ void split_and_transpose_kernel(const float* __restrict__ in,
 }
 
 } // namespace
-
-static inline void grouped_matmul_transposed(const float* A_packed,
-                                             float** B_ptrs,
-                                             float* C_packed,
-                                             const int* expert_offsets,
-                                             const int* expert_counts,
-                                             int topk_total,
-                                             int K,
-                                             int N,
-                                             cudaStream_t stream) {
-    if (topk_total <= 0 || K <= 0 || N <= 0) return;
-    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
-    dim3 gridDim((N + TILE_SIZE - 1) / TILE_SIZE,
-                 (topk_total + TILE_SIZE - 1) / TILE_SIZE,
-                 NUM_EXPERTS);
-    sgemm_BT_grouped_kernel<<<gridDim, blockDim, 0, stream>>>(
-        A_packed,
-        B_ptrs,
-        C_packed,
-        expert_offsets,
-        expert_counts,
-        K,
-        N);
-    CHECK_CUDA(cudaGetLastError());
-}
 
 // Global model loader (definition)
 std::unique_ptr<ModelLoader> g_model_loader;
@@ -690,9 +526,9 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     Tensor gate({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, gate_buf_, false, device_id_);
     Tensor up({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, up_buf_, false, device_id_);
 
-    grouped_matmul_transposed(x_routed_buf_, w1_ptrs_, gate_buf_, expert_offsets_, expert_counts_,
+    tensor_ops::grouped_matmul_transposed(x_routed_buf_, w1_ptrs_, gate_buf_, expert_offsets_, expert_counts_,
                                   topk_total, static_cast<int>(hidden_size), MOE_INTERMEDIATE_SIZE, stream);
-    grouped_matmul_transposed(x_routed_buf_, w3_ptrs_, up_buf_, expert_offsets_, expert_counts_,
+    tensor_ops::grouped_matmul_transposed(x_routed_buf_, w3_ptrs_, up_buf_, expert_offsets_, expert_counts_,
                                   topk_total, static_cast<int>(hidden_size), MOE_INTERMEDIATE_SIZE, stream);
 
     Tensor gate_silu({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, gate_silu_buf_, false, device_id_);
@@ -701,7 +537,7 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     Tensor hidden({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, hidden_buf_, false, device_id_);
     tensor_ops::mul(gate_silu, up, hidden, stream);
 
-    grouped_matmul_transposed(hidden_buf_, w2_ptrs_, y_routed_buf_, expert_offsets_, expert_counts_,
+    tensor_ops::grouped_matmul_transposed(hidden_buf_, w2_ptrs_, y_routed_buf_, expert_offsets_, expert_counts_,
                                   topk_total, MOE_INTERMEDIATE_SIZE, static_cast<int>(hidden_size), stream);
 
     int scatter_blocks = ((size_t)num_tokens * hidden_size + BLOCK - 1) / BLOCK;
@@ -739,39 +575,71 @@ Attention::Attention(int layer_idx, int device_id) : layer_idx_(layer_idx), devi
     ss_q_ln << "layers." << layer_idx << ".self_attn.q_layernorm.weight";
     ss_k_ln << "layers." << layer_idx << ".self_attn.k_layernorm.weight";
     
-    q_proj_ = Tensor::load_from_file(ss_q.str(), device_id_);
-    k_proj_ = Tensor::load_from_file(ss_k.str(), device_id_);
-    v_proj_ = Tensor::load_from_file(ss_v.str(), device_id_);
+    Tensor q_proj = Tensor::load_from_file(ss_q.str(), device_id_);
+    Tensor k_proj = Tensor::load_from_file(ss_k.str(), device_id_);
+    Tensor v_proj = Tensor::load_from_file(ss_v.str(), device_id_);
+
+    size_t hidden = HIDDEN_SIZE;
+    size_t q_dim = NUM_ATTENTION_HEADS * HEAD_DIM;
+    size_t kv_dim = NUM_KEY_VALUE_HEADS * HEAD_DIM;
+    size_t qkv_dim = q_dim + 2 * kv_dim;
+
+    qkv_proj_ = Tensor({qkv_dim, hidden}, device_id_);
+
+    CHECK_CUDA(cudaSetDevice(device_id_));
+
+    CHECK_CUDA(cudaMemcpyAsync(
+        qkv_proj_.data(),
+        q_proj.data(),
+        q_dim * hidden * sizeof(float),
+        cudaMemcpyDeviceToDevice, 0));
+
+    CHECK_CUDA(cudaMemcpyAsync(
+        qkv_proj_.data() + q_dim * hidden,
+        k_proj.data(),
+        kv_dim * hidden * sizeof(float),
+        cudaMemcpyDeviceToDevice, 0));
+
+    CHECK_CUDA(cudaMemcpyAsync(
+        qkv_proj_.data() + (q_dim + kv_dim) * hidden,
+        v_proj.data(),
+        kv_dim * hidden * sizeof(float),
+        cudaMemcpyDeviceToDevice, 0));
+
+    CHECK_CUDA(cudaStreamSynchronize(0));
+
     o_proj_ = Tensor::load_from_file(ss_o.str(), device_id_);
     
     q_layernorm_ = std::make_unique<RMSNorm>(ss_q_ln.str(), device_id_);
     k_layernorm_ = std::make_unique<RMSNorm>(ss_k_ln.str(), device_id_);
 
     size_t tokens = MAX_TOKENS;
-    size_t qkv_full = tokens * NUM_ATTENTION_HEADS * HEAD_DIM;
-    size_t kv_compact = tokens * NUM_KEY_VALUE_HEADS * HEAD_DIM;
+    size_t q_full = tokens * NUM_ATTENTION_HEADS * HEAD_DIM;
+    size_t kv_full = tokens * NUM_KEY_VALUE_HEADS * HEAD_DIM;
     size_t scores_elems = MAX_BATCH_SIZE * NUM_ATTENTION_HEADS * MAX_SEQ_LEN * MAX_SEQ_LEN;
     size_t output_elems = tokens * HIDDEN_SIZE;
     CHECK_CUDA(cudaSetDevice(device_id_));
-    CHECK_CUDA(cudaMalloc(&q_proj_out_buf_, qkv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&k_proj_out_buf_, kv_compact * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&v_proj_out_buf_, kv_compact * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&q_normed_buf_, qkv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&k_normed_buf_, kv_compact * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&q_buf_, qkv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&k_buf_, kv_compact * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&v_buf_, kv_compact * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&k_repeated_buf_, qkv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&v_repeated_buf_, qkv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&qkv_proj_out_buf_, (q_full + kv_full*2) * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&q_proj_out_buf_, q_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&k_proj_out_buf_, kv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&v_proj_out_buf_, kv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&q_normed_buf_, q_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&k_normed_buf_, kv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&q_buf_, q_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&k_buf_, kv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&v_buf_, kv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&k_repeated_buf_, q_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&v_repeated_buf_, q_full * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&scores_buf_, scores_elems * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&attn_weights_buf_, scores_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&attn_output_buf_, qkv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&attn_transposed_buf_, qkv_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&attn_output_buf_, q_full * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&attn_transposed_buf_, q_full * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&output_flat_buf_, output_elems * sizeof(float)));
 }
 
 Attention::~Attention() {
     CHECK_CUDA(cudaSetDevice(device_id_));
+    if (qkv_proj_out_buf_) CHECK_CUDA(cudaFree(qkv_proj_out_buf_));
     if (q_proj_out_buf_) CHECK_CUDA(cudaFree(q_proj_out_buf_));
     if (k_proj_out_buf_) CHECK_CUDA(cudaFree(k_proj_out_buf_));
     if (v_proj_out_buf_) CHECK_CUDA(cudaFree(v_proj_out_buf_));
@@ -789,6 +657,30 @@ Attention::~Attention() {
     if (output_flat_buf_) CHECK_CUDA(cudaFree(output_flat_buf_));
 }
 
+__global__ void split_qkv_kernel(
+    const float* qkv,
+    float* q, float* k, float* v,
+    int rows, int q_dim, int kv_dim)
+{
+    int row = blockIdx.y;
+    int col = blockIdx.x * blockDim.x + threadIdx.x;
+
+    int qkv_dim = q_dim + 2 * kv_dim;
+
+    if (row < rows) {
+        if (col < q_dim)
+            q[row*q_dim + col] =
+                qkv[row*qkv_dim + col];
+
+        if (col < kv_dim) {
+            k[row*kv_dim + col] =
+                qkv[row*qkv_dim + q_dim + col];
+            v[row*kv_dim + col] =
+                qkv[row*qkv_dim + q_dim + kv_dim + col];
+        }
+    }
+}
+
 void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                        const Tensor* attention_mask, Tensor& output, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(device_id_));
@@ -800,15 +692,53 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     // Flatten
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
-    // Project Q, K, V
-    Tensor q_proj_out({batch * seq_len, NUM_ATTENTION_HEADS * HEAD_DIM}, q_proj_out_buf_, false, device_id_);
-    Tensor k_proj_out({batch * seq_len, NUM_KEY_VALUE_HEADS * HEAD_DIM}, k_proj_out_buf_, false, device_id_);
-    Tensor v_proj_out({batch * seq_len, NUM_KEY_VALUE_HEADS * HEAD_DIM}, v_proj_out_buf_, false, device_id_);
+    const size_t q_dim  = NUM_ATTENTION_HEADS * HEAD_DIM;
+    const size_t kv_dim = NUM_KEY_VALUE_HEADS * HEAD_DIM;
+    const size_t qkv_dim = q_dim + 2 * kv_dim;
+
+    // (B*S, qkv_dim)
+    Tensor qkv_proj_out(
+        {batch * seq_len, qkv_dim},
+        qkv_proj_out_buf_,
+        false,
+        device_id_);
+
+    tensor_ops::matmul_transposed(
+        x_flat,
+        qkv_proj_,
+        qkv_proj_out,
+        stream);
     
-    tensor_ops::matmul_transposed(x_flat, q_proj_, q_proj_out, stream);
-    tensor_ops::matmul_transposed(x_flat, k_proj_, k_proj_out, stream);
-    tensor_ops::matmul_transposed(x_flat, v_proj_, v_proj_out, stream);
-    
+    dim3 block(256);
+    dim3 grid(
+        (q_dim + block.x - 1) / block.x,
+        batch * seq_len);
+
+    split_qkv_kernel<<<grid, block, 0, stream>>>(
+        qkv_proj_out.data(),
+        q_proj_out_buf_,
+        k_proj_out_buf_,
+        v_proj_out_buf_,
+        batch * seq_len,
+        q_dim,
+        kv_dim);
+
+    Tensor q_proj_out(
+        {batch * seq_len, q_dim},
+        q_proj_out_buf_,
+        false,
+        device_id_);
+    Tensor k_proj_out(
+        {batch * seq_len, kv_dim},
+        k_proj_out_buf_,
+        false,
+        device_id_);
+    Tensor v_proj_out(
+        {batch * seq_len, kv_dim},
+        v_proj_out_buf_,
+        false,
+        device_id_);
+
     Tensor q_reshaped = q_proj_out.view({batch, seq_len, NUM_ATTENTION_HEADS, HEAD_DIM});
     Tensor k_reshaped = k_proj_out.view({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});
     Tensor v_reshaped = v_proj_out.view({batch, seq_len, NUM_KEY_VALUE_HEADS, HEAD_DIM});

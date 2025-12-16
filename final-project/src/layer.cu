@@ -295,6 +295,140 @@ __global__ void sgemm_BT_kernel(const float* A, const float* B, float* C, int M,
   }
 }
 
+
+__global__ void sgemm_BT_grouped_kernel(const float* __restrict__ A_packed,
+                                        float** __restrict__ B_ptrs,
+                                        float* __restrict__ C_packed,
+                                        const int* __restrict__ expert_offsets,
+                                        const int* __restrict__ expert_counts,
+                                        int K, int N) {
+    __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
+    __shared__ float B_Tile[TILE_SIZE][TILE_SIZE];
+
+    int expert = blockIdx.z;
+    if (expert >= NUM_EXPERTS) return;
+    int M_e = expert_counts[expert];
+    if (M_e <= 0) return;
+
+    const int block_global_row_base = blockIdx.y * TILE_SIZE;
+    if (block_global_row_base >= M_e) return;
+
+    const int block_global_col_base = blockIdx.x * TILE_SIZE;
+
+    const int thread_tile_row_base = threadIdx.y * MICRO_TILE_M;
+    const int thread_tile_col_base = threadIdx.x * MICRO_TILE_N;
+    const int thread_global_row_base = block_global_row_base + thread_tile_row_base;
+    const int thread_global_col_base = block_global_col_base + thread_tile_col_base;
+
+    int base = expert_offsets[expert];
+    const float* A = A_packed + static_cast<size_t>(base) * K;
+    float* C = C_packed + static_cast<size_t>(base) * N;
+    const float* B = B_ptrs[expert];
+
+    float accum[MICRO_TILE_M][MICRO_TILE_N];
+#pragma unroll
+    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+            accum[mi][ni] = 0.0f;
+        }
+    }
+
+    const int K_tiled_num = (K + TILE_SIZE - 1) / TILE_SIZE;
+
+    for (int K_tile_idx = 0; K_tile_idx < K_tiled_num; ++K_tile_idx) {
+        const int k_tile_base = K_tile_idx * TILE_SIZE;
+
+        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
+            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
+                int global_row = thread_global_row_base + mtile_row_offset;
+                int tile_row = thread_tile_row_base + mtile_row_offset;
+                int global_vec_col = k_tile_base + tile_vec_col;
+
+                if (global_row < M_e && global_vec_col + 3 < K) {
+                    const float4* srcA = reinterpret_cast<const float4*>(&A[global_row * K + global_vec_col]);
+                    float4* dstA = reinterpret_cast<float4*>(&A_Tile[tile_row][tile_vec_col]);
+                    *dstA = *srcA;
+                } else {
+#pragma unroll
+                    for (int lane = 0; lane < 4; ++lane) {
+                        int global_col = global_vec_col + lane;
+                        int tile_col = tile_vec_col + lane;
+                        A_Tile[tile_row][tile_col] = (global_row < M_e && global_col < K)
+                                                         ? A[global_row * K + global_col]
+                                                         : 0.0f;
+                    }
+                }
+            }
+        }
+
+        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
+            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
+                
+                int tile_n_idx = thread_tile_row_base + mtile_row_offset;
+                int tile_k_idx = tile_vec_col;
+
+                int global_n_idx = block_global_col_base + tile_n_idx;
+                int global_k_idx = k_tile_base + tile_k_idx;
+
+                float4 val = {0.0f, 0.0f, 0.0f, 0.0f};
+
+                if (global_n_idx < N && global_k_idx + 3 < K) {
+                    val = *reinterpret_cast<const float4*>(&B[global_n_idx * K + global_k_idx]);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int cur_k = global_k_idx + i;
+                        if (global_n_idx < N && cur_k < K) {
+                            reinterpret_cast<float*>(&val)[i] = B[global_n_idx * K + cur_k];
+                        }
+                    }
+                }
+
+                B_Tile[tile_k_idx + 0][tile_n_idx] = val.x;
+                B_Tile[tile_k_idx + 1][tile_n_idx] = val.y;
+                B_Tile[tile_k_idx + 2][tile_n_idx] = val.z;
+                B_Tile[tile_k_idx + 3][tile_n_idx] = val.w;
+            }
+        }
+
+        __syncthreads();
+
+#pragma unroll
+        for (int k = 0; k < TILE_SIZE; ++k) {
+            float bFrag[MICRO_TILE_N];
+#pragma unroll
+            for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+                bFrag[ni] = B_Tile[k][thread_tile_col_base + ni];
+            }
+
+#pragma unroll
+            for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+                float aVal = A_Tile[thread_tile_row_base + mi][k];
+#pragma unroll
+                for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+                    accum[mi][ni] += aVal * bFrag[ni];
+                }
+            }
+        }
+
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+        int globalRow = thread_global_row_base + mi;
+        if (globalRow >= M_e) continue;
+#pragma unroll
+        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+            int globalCol = thread_global_col_base + ni;
+            if (globalCol < N) {
+                C[globalRow * N + globalCol] = accum[mi][ni];
+            }
+        }
+    }
+}
+
 __global__ void softmax_kernel(const float* x, float* y, int inner_size) {
     extern __shared__ float sh[];
     float* maxbuf = sh;
@@ -496,6 +630,31 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t
     CHECK_CUDA(cudaSetDevice(a.device_id()));
     sgemm_BT_kernel<<<gridDim, blockDim, 0, stream>>>(a.data(), b.data(), c.data(),
                                               static_cast<int>(m), static_cast<int>(n), static_cast<int>(k));
+    CHECK_CUDA(cudaGetLastError());
+}
+
+void grouped_matmul_transposed(const float* A_packed,
+                                             float** B_ptrs,
+                                             float* C_packed,
+                                             const int* expert_offsets,
+                                             const int* expert_counts,
+                                             int topk_total,
+                                             int K,
+                                             int N,
+                                             cudaStream_t stream) {
+    if (topk_total <= 0 || K <= 0 || N <= 0) return;
+    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
+    dim3 gridDim((N + TILE_SIZE - 1) / TILE_SIZE,
+                 (topk_total + TILE_SIZE - 1) / TILE_SIZE,
+                 NUM_EXPERTS);
+    sgemm_BT_grouped_kernel<<<gridDim, blockDim, 0, stream>>>(
+        A_packed,
+        B_ptrs,
+        C_packed,
+        expert_offsets,
+        expert_counts,
+        K,
+        N);
     CHECK_CUDA(cudaGetLastError());
 }
 
