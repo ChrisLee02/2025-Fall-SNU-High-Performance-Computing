@@ -15,6 +15,11 @@
 namespace {
 
 constexpr int BLOCK = 256;
+constexpr int TILE_SIZE = 64;
+constexpr int MICRO_TILE_M = 8;
+constexpr int MICRO_TILE_N = 4;
+constexpr int THREADS_PER_BLOCK_Y = (TILE_SIZE / MICRO_TILE_M);
+constexpr int THREADS_PER_BLOCK_X = (TILE_SIZE / MICRO_TILE_N);
 __global__ void add_bias_kernel(float* data, const float* bias, size_t rows, size_t cols) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     size_t total = rows * cols;
@@ -32,15 +37,6 @@ __global__ void embedding_lookup_kernel(const int* ids, const float* embedding,
     int d = idx % hidden_size;
     int id = ids[token];
     out[idx] = embedding[id * hidden_size + d];
-}
-
-__global__ void causal_mask_kernel(float* scores, int seq_len) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = seq_len * seq_len;
-    if (idx >= total) return;
-    int row = idx / seq_len;
-    int col = idx % seq_len;
-    if (col > row) scores[idx] = -INFINITY;
 }
 
 __global__ void qk_matmul_kernel(const float* q, const float* k, float* scores,
@@ -168,59 +164,232 @@ __global__ void route_topk_kernel(const float* router_logits,
     }
 }
 
-__global__ void fused_w1_w3_gate_kernel(const float* x,
-                                        float** w1_ptrs,
-                                        float** w3_ptrs,
-                                        const int* topk_idx,
-                                        float* gate_out,
-                                        int hidden_size,
-                                        int expert_hidden_size,
-                                        int num_experts_per_tok) {
-    int tok_k = blockIdx.x;
-    int token = tok_k / num_experts_per_tok;
-    int k = tok_k % num_experts_per_tok;
-    int expert = topk_idx[token * num_experts_per_tok + k];
-    const float* x_ptr = x + token * hidden_size;
-
-    for (int d = threadIdx.x; d < expert_hidden_size; d += blockDim.x) {
-        const float* w1 = w1_ptrs[expert] + d * hidden_size;
-        const float* w3 = w3_ptrs[expert] + d * hidden_size;
-        float s1 = 0.0f, s3 = 0.0f;
-        for (int h = 0; h < hidden_size; ++h) {
-            float xv = x_ptr[h];
-            s1 += w1[h] * xv;
-            s3 += w3[h] * xv;
-        }
-        float gate = s1 / (1.0f + expf(-s1));
-        int base = tok_k * expert_hidden_size + d;
-        gate_out[base] = gate * s3;
+__global__ void count_experts_kernel(const int* topk_idx,
+                                     int topk_total,
+                                     int* expert_counts,
+                                     int num_experts) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= topk_total) return;
+    int e = topk_idx[idx];
+    if (e >= 0 && e < num_experts) {
+        atomicAdd(&expert_counts[e], 1);
     }
 }
 
-__global__ void finalize_output_kernel(const float* x,
-                                       float** w2_ptrs,
-                                       const int* topk_idx,
-                                       const float* topk_weight,
-                                       const float* gate_out,
-                                       float* output,
-                                       int hidden_size,
-                                       int expert_hidden_size,
-                                       int num_experts_per_tok) {
-    int token = blockIdx.x;
-    for (int h = threadIdx.x; h < hidden_size; h += blockDim.x) {
-        float acc = 0.0f;
-        for (int k = 0; k < num_experts_per_tok; ++k) {
-            int expert = topk_idx[token * num_experts_per_tok + k];
-            float weight = topk_weight[token * num_experts_per_tok + k];
-            const float* w2 = w2_ptrs[expert] + h * expert_hidden_size;
-            const float* gate = gate_out + (token * num_experts_per_tok + k) * expert_hidden_size;
-            float sum = 0.0f;
-            for (int d = 0; d < expert_hidden_size; ++d) {
-                sum += w2[d] * gate[d];
-            }
-            acc += weight * sum;
+__global__ void exclusive_scan_64_kernel(const int* counts,
+                                         int* offsets) {
+    __shared__ int sh_counts[NUM_EXPERTS];
+    int tid = threadIdx.x;
+    if (tid < NUM_EXPERTS) {
+        sh_counts[tid] = counts[tid];
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int sum = 0;
+        offsets[0] = 0;
+        for (int i = 0; i < NUM_EXPERTS; ++i) {
+            sum += sh_counts[i];
+            offsets[i + 1] = sum;
         }
-        output[token * hidden_size + h] = acc;
+    }
+}
+
+__global__ void bucket_fill_kernel(const int* topk_idx,
+                                   int topk_total,
+                                   const int* expert_offsets,
+                                   int* expert_cursors,
+                                   int* sorted_tok_k,
+                                   int* pos_of_tok_k,
+                                   int num_experts) {
+    int tok_k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tok_k >= topk_total) return;
+    int e = topk_idx[tok_k];
+    if (e < 0 || e >= num_experts) return;
+    int cursor = atomicAdd(&expert_cursors[e], 1);
+    int p = expert_offsets[e] + cursor;
+    sorted_tok_k[p] = tok_k;
+    pos_of_tok_k[tok_k] = p;
+}
+
+__global__ void gather_x_routed_kernel(const float* x_flat,
+                                       const int* sorted_tok_k,
+                                       float* x_routed,
+                                       int topk_total,
+                                       int hidden_size,
+                                       int num_experts_per_tok,
+                                       int num_tokens) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = topk_total * hidden_size;
+    if (idx >= total) return;
+    int h = idx % hidden_size;
+    int p = idx / hidden_size;
+    int tok_k = sorted_tok_k[p];
+    int token = tok_k / num_experts_per_tok;
+    if (token >= num_tokens) return;
+    x_routed[p * hidden_size + h] = x_flat[token * hidden_size + h];
+}
+
+__global__ void scatter_reduce_kernel(
+    const float* y_routed,
+    const int* pos_of_tok_k,
+    const float* topk_weight,
+    float* y_flat,
+    int num_tokens,
+    int hidden_size,
+    int num_experts_per_tok)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = num_tokens * hidden_size;
+    if (idx >= total) return;
+
+    int h = idx % hidden_size;
+    int token = idx / hidden_size;
+
+    float acc = 0.0f;
+    int base = token * num_experts_per_tok;
+
+#pragma unroll
+    for (int k = 0; k < num_experts_per_tok; ++k) {
+        int tok_k = base + k;
+        int p = pos_of_tok_k[tok_k];
+        acc += topk_weight[tok_k] * y_routed[p * hidden_size + h];
+    }
+
+    y_flat[token * hidden_size + h] = acc;
+}
+
+
+
+__global__ void sgemm_BT_grouped_kernel(const float* __restrict__ A_packed,
+                                        float** __restrict__ B_ptrs,
+                                        float* __restrict__ C_packed,
+                                        const int* __restrict__ expert_offsets,
+                                        const int* __restrict__ expert_counts,
+                                        int K, int N) {
+    __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
+    __shared__ float B_Tile[TILE_SIZE][TILE_SIZE];
+
+    int expert = blockIdx.z;
+    if (expert >= NUM_EXPERTS) return;
+    int M_e = expert_counts[expert];
+    if (M_e <= 0) return;
+
+    const int block_global_row_base = blockIdx.y * TILE_SIZE;
+    if (block_global_row_base >= M_e) return;
+
+    const int block_global_col_base = blockIdx.x * TILE_SIZE;
+
+    const int thread_tile_row_base = threadIdx.y * MICRO_TILE_M;
+    const int thread_tile_col_base = threadIdx.x * MICRO_TILE_N;
+    const int thread_global_row_base = block_global_row_base + thread_tile_row_base;
+    const int thread_global_col_base = block_global_col_base + thread_tile_col_base;
+
+    int base = expert_offsets[expert];
+    const float* A = A_packed + static_cast<size_t>(base) * K;
+    float* C = C_packed + static_cast<size_t>(base) * N;
+    const float* B = B_ptrs[expert];
+
+    float accum[MICRO_TILE_M][MICRO_TILE_N];
+#pragma unroll
+    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+            accum[mi][ni] = 0.0f;
+        }
+    }
+
+    const int K_tiled_num = (K + TILE_SIZE - 1) / TILE_SIZE;
+
+    for (int K_tile_idx = 0; K_tile_idx < K_tiled_num; ++K_tile_idx) {
+        const int k_tile_base = K_tile_idx * TILE_SIZE;
+
+        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
+            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
+                int global_row = thread_global_row_base + mtile_row_offset;
+                int tile_row = thread_tile_row_base + mtile_row_offset;
+                int global_vec_col = k_tile_base + tile_vec_col;
+
+                if (global_row < M_e && global_vec_col + 3 < K) {
+                    const float4* srcA = reinterpret_cast<const float4*>(&A[global_row * K + global_vec_col]);
+                    float4* dstA = reinterpret_cast<float4*>(&A_Tile[tile_row][tile_vec_col]);
+                    *dstA = *srcA;
+                } else {
+#pragma unroll
+                    for (int lane = 0; lane < 4; ++lane) {
+                        int global_col = global_vec_col + lane;
+                        int tile_col = tile_vec_col + lane;
+                        A_Tile[tile_row][tile_col] = (global_row < M_e && global_col < K)
+                                                         ? A[global_row * K + global_col]
+                                                         : 0.0f;
+                    }
+                }
+            }
+        }
+
+        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
+            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
+                
+                int tile_n_idx = thread_tile_row_base + mtile_row_offset;
+                int tile_k_idx = tile_vec_col;
+
+                int global_n_idx = block_global_col_base + tile_n_idx;
+                int global_k_idx = k_tile_base + tile_k_idx;
+
+                float4 val = {0.0f, 0.0f, 0.0f, 0.0f};
+
+                if (global_n_idx < N && global_k_idx + 3 < K) {
+                    val = *reinterpret_cast<const float4*>(&B[global_n_idx * K + global_k_idx]);
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        int cur_k = global_k_idx + i;
+                        if (global_n_idx < N && cur_k < K) {
+                            reinterpret_cast<float*>(&val)[i] = B[global_n_idx * K + cur_k];
+                        }
+                    }
+                }
+
+                B_Tile[tile_k_idx + 0][tile_n_idx] = val.x;
+                B_Tile[tile_k_idx + 1][tile_n_idx] = val.y;
+                B_Tile[tile_k_idx + 2][tile_n_idx] = val.z;
+                B_Tile[tile_k_idx + 3][tile_n_idx] = val.w;
+            }
+        }
+
+        __syncthreads();
+
+#pragma unroll
+        for (int k = 0; k < TILE_SIZE; ++k) {
+            float bFrag[MICRO_TILE_N];
+#pragma unroll
+            for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+                bFrag[ni] = B_Tile[k][thread_tile_col_base + ni];
+            }
+
+#pragma unroll
+            for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+                float aVal = A_Tile[thread_tile_row_base + mi][k];
+#pragma unroll
+                for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+                    accum[mi][ni] += aVal * bFrag[ni];
+                }
+            }
+        }
+
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+        int globalRow = thread_global_row_base + mi;
+        if (globalRow >= M_e) continue;
+#pragma unroll
+        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+            int globalCol = thread_global_col_base + ni;
+            if (globalCol < N) {
+                C[globalRow * N + globalCol] = accum[mi][ni];
+            }
+        }
     }
 }
 
@@ -247,6 +416,31 @@ __global__ void split_and_transpose_kernel(const float* __restrict__ in,
 
 } // namespace
 
+static inline void grouped_matmul_transposed(const float* A_packed,
+                                             float** B_ptrs,
+                                             float* C_packed,
+                                             const int* expert_offsets,
+                                             const int* expert_counts,
+                                             int topk_total,
+                                             int K,
+                                             int N,
+                                             cudaStream_t stream) {
+    if (topk_total <= 0 || K <= 0 || N <= 0) return;
+    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
+    dim3 gridDim((N + TILE_SIZE - 1) / TILE_SIZE,
+                 (topk_total + TILE_SIZE - 1) / TILE_SIZE,
+                 NUM_EXPERTS);
+    sgemm_BT_grouped_kernel<<<gridDim, blockDim, 0, stream>>>(
+        A_packed,
+        B_ptrs,
+        C_packed,
+        expert_offsets,
+        expert_counts,
+        K,
+        N);
+    CHECK_CUDA(cudaGetLastError());
+}
+
 // Global model loader (definition)
 std::unique_ptr<ModelLoader> g_model_loader;
 
@@ -255,20 +449,23 @@ std::unique_ptr<ModelLoader> g_model_loader;
 // ============================================================================
 
 // MLP (Feed-Forward Network) implementation
-MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file, int device_id)
-    : device_id_(device_id) {
+MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file,
+         int device_id, bool allocate_buffers)
+    : device_id_(device_id), allocate_buffers_(allocate_buffers) {
     w1_ = Tensor::load_from_file(w1_file, device_id_);
     w2_ = Tensor::load_from_file(w2_file, device_id_);
     w3_ = Tensor::load_from_file(w3_file, device_id_);
 
-    size_t gate_bytes = static_cast<size_t>(MAX_TOKENS) * INTERMEDIATE_SIZE * sizeof(float);
-    size_t y_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(float);
-    CHECK_CUDA(cudaSetDevice(device_id_));
-    CHECK_CUDA(cudaMalloc(&gate_buf_, gate_bytes));
-    CHECK_CUDA(cudaMalloc(&gate_silu_buf_, gate_bytes));
-    CHECK_CUDA(cudaMalloc(&up_buf_, gate_bytes));
-    CHECK_CUDA(cudaMalloc(&hidden_buf_, gate_bytes));
-    CHECK_CUDA(cudaMalloc(&y_flat_buf_, y_bytes));
+    if (allocate_buffers_) {
+        size_t gate_bytes = static_cast<size_t>(MAX_TOKENS) * INTERMEDIATE_SIZE * sizeof(float);
+        size_t y_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(float);
+        CHECK_CUDA(cudaSetDevice(device_id_));
+        CHECK_CUDA(cudaMalloc(&gate_buf_, gate_bytes));
+        CHECK_CUDA(cudaMalloc(&gate_silu_buf_, gate_bytes));
+        CHECK_CUDA(cudaMalloc(&up_buf_, gate_bytes));
+        CHECK_CUDA(cudaMalloc(&hidden_buf_, gate_bytes));
+        CHECK_CUDA(cudaMalloc(&y_flat_buf_, y_bytes));
+    }
 }
 
 MLP::~MLP() {
@@ -281,6 +478,10 @@ MLP::~MLP() {
 }
 
 void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
+    if (!allocate_buffers_) {
+        printf("Error: MLP::forward called with allocate_buffers_ == false\n");
+        exit(EXIT_FAILURE);
+    }
     CHECK_CUDA(cudaSetDevice(device_id_));
     // x: (batch, seq_len, hidden_size)
     // w1: (intermediate_size, hidden_size)
@@ -337,7 +538,7 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx, int device_id) : device_id_(device
         ss_w2 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w2.weight";
         ss_w3 << "layers." << layer_idx << ".feed_forward.experts." << i << ".w3.weight";
         
-        experts_.emplace_back(ss_w1.str(), ss_w2.str(), ss_w3.str(), device_id_);
+        experts_.emplace_back(ss_w1.str(), ss_w2.str(), ss_w3.str(), device_id_, false);
     }
 
     std::vector<float*> h_w1(NUM_EXPERTS);
@@ -368,16 +569,34 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx, int device_id) : device_id_(device
     }
 
     size_t tokens = MAX_TOKENS;
+    size_t topk_cap = tokens * NUM_EXPERTS_PER_TOK;
     size_t router_bytes = tokens * NUM_EXPERTS * sizeof(float);
-    size_t topk_bytes = tokens * NUM_EXPERTS_PER_TOK;
-    size_t gate_bytes = tokens * NUM_EXPERTS_PER_TOK * MOE_INTERMEDIATE_SIZE * sizeof(float);
+    size_t topk_idx_bytes = topk_cap * sizeof(int);
+    size_t topk_weight_bytes = topk_cap * sizeof(float);
+    size_t gate_bytes = topk_cap * MOE_INTERMEDIATE_SIZE * sizeof(float);
     size_t y_bytes = tokens * HIDDEN_SIZE * sizeof(float);
+    size_t counts_bytes = NUM_EXPERTS * sizeof(int);
+    size_t offsets_bytes = (NUM_EXPERTS + 1) * sizeof(int);
+    size_t x_routed_bytes = topk_cap * HIDDEN_SIZE * sizeof(float);
+    size_t moe_bytes = topk_cap * MOE_INTERMEDIATE_SIZE * sizeof(float);
+    size_t y_routed_bytes = topk_cap * HIDDEN_SIZE * sizeof(float);
     CHECK_CUDA(cudaSetDevice(device_id_));
     CHECK_CUDA(cudaMalloc(&router_logits_buf_, router_bytes));
-    CHECK_CUDA(cudaMalloc(&topk_idx_buf_, topk_bytes * sizeof(int)));
-    CHECK_CUDA(cudaMalloc(&topk_weight_buf_, topk_bytes * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&topk_idx_buf_, topk_idx_bytes));
+    CHECK_CUDA(cudaMalloc(&topk_weight_buf_, topk_weight_bytes));
     CHECK_CUDA(cudaMalloc(&gate_out_buf_, gate_bytes));
     CHECK_CUDA(cudaMalloc(&y_flat_buf_, y_bytes));
+    CHECK_CUDA(cudaMalloc(&expert_counts_, counts_bytes));
+    CHECK_CUDA(cudaMalloc(&expert_offsets_, offsets_bytes));
+    CHECK_CUDA(cudaMalloc(&expert_cursors_, counts_bytes));
+    CHECK_CUDA(cudaMalloc(&sorted_tok_k_, topk_idx_bytes));
+    CHECK_CUDA(cudaMalloc(&pos_of_tok_k_, topk_idx_bytes));
+    CHECK_CUDA(cudaMalloc(&x_routed_buf_, x_routed_bytes));
+    CHECK_CUDA(cudaMalloc(&gate_buf_, moe_bytes));
+    CHECK_CUDA(cudaMalloc(&up_buf_, moe_bytes));
+    CHECK_CUDA(cudaMalloc(&gate_silu_buf_, moe_bytes));
+    CHECK_CUDA(cudaMalloc(&hidden_buf_, moe_bytes));
+    CHECK_CUDA(cudaMalloc(&y_routed_buf_, y_routed_bytes));
 }
 
 SparseMoeBlock::~SparseMoeBlock() {
@@ -388,6 +607,17 @@ SparseMoeBlock::~SparseMoeBlock() {
     if (router_logits_buf_) CHECK_CUDA(cudaFree(router_logits_buf_));
     if (topk_idx_buf_) CHECK_CUDA(cudaFree(topk_idx_buf_));
     if (topk_weight_buf_) CHECK_CUDA(cudaFree(topk_weight_buf_));
+    if (expert_counts_) CHECK_CUDA(cudaFree(expert_counts_));
+    if (expert_offsets_) CHECK_CUDA(cudaFree(expert_offsets_));
+    if (expert_cursors_) CHECK_CUDA(cudaFree(expert_cursors_));
+    if (sorted_tok_k_) CHECK_CUDA(cudaFree(sorted_tok_k_));
+    if (pos_of_tok_k_) CHECK_CUDA(cudaFree(pos_of_tok_k_));
+    if (x_routed_buf_) CHECK_CUDA(cudaFree(x_routed_buf_));
+    if (gate_buf_) CHECK_CUDA(cudaFree(gate_buf_));
+    if (up_buf_) CHECK_CUDA(cudaFree(up_buf_));
+    if (gate_silu_buf_) CHECK_CUDA(cudaFree(gate_silu_buf_));
+    if (hidden_buf_) CHECK_CUDA(cudaFree(hidden_buf_));
+    if (y_routed_buf_) CHECK_CUDA(cudaFree(y_routed_buf_));
     if (gate_out_buf_) CHECK_CUDA(cudaFree(gate_out_buf_));
     if (y_flat_buf_) CHECK_CUDA(cudaFree(y_flat_buf_));
 }
@@ -399,14 +629,15 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
     
+    int num_tokens = static_cast<int>(batch * seq_len);
+   
+    int topk_total = num_tokens * NUM_EXPERTS_PER_TOK;
+    
     // Flatten
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
     Tensor router_logits_view({batch * seq_len, NUM_EXPERTS}, router_logits_buf_, false, device_id_);
     tensor_ops::matmul_transposed(x_flat, gate_, router_logits_view, stream);
-
-    int num_tokens = static_cast<int>(batch * seq_len);
-    int topk_total = num_tokens * NUM_EXPERTS_PER_TOK;
 
     route_topk_kernel<<<num_tokens, 1, 0, stream>>>(router_logits_view.data(),
                                                          USE_EXPERT_BIAS ? expert_bias_.data() : nullptr,
@@ -420,26 +651,70 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
                                                          ROUTED_SCALING_FACTOR);
     CHECK_CUDA(cudaGetLastError());
 
-    int expert_hidden_size = static_cast<int>(experts_[0].w1().size(0));
-    Tensor gate_out({static_cast<size_t>(topk_total), static_cast<size_t>(expert_hidden_size)},
-                    gate_out_buf_, false, device_id_);
-
-    fused_w1_w3_gate_kernel<<<topk_total, 256, 0, stream>>>(x_flat.data(), w1_ptrs_, w3_ptrs_,
-                                                                 topk_idx_buf_,
-                                                                 gate_out.data(),
-                                                                 static_cast<int>(hidden_size),
-                                                                 expert_hidden_size,
-                                                                 NUM_EXPERTS_PER_TOK);
-    CHECK_CUDA(cudaGetLastError());
-
     Tensor y_flat({batch * seq_len, hidden_size}, y_flat_buf_, false, device_id_);
-    finalize_output_kernel<<<num_tokens, 256, 0, stream>>>(x_flat.data(), w2_ptrs_, topk_idx_buf_,
-                                                topk_weight_buf_, gate_out.data(),
-                                                y_flat.data(),
-                                                static_cast<int>(hidden_size),
-                                                expert_hidden_size,
-                                                NUM_EXPERTS_PER_TOK);
+
+    CHECK_CUDA(cudaMemsetAsync(y_flat_buf_, 0,
+                                   static_cast<size_t>(num_tokens) * hidden_size * sizeof(float),
+                                   stream));
+    CHECK_CUDA(cudaMemsetAsync(expert_counts_, 0, NUM_EXPERTS * sizeof(int), stream));
+    CHECK_CUDA(cudaMemsetAsync(expert_cursors_, 0, NUM_EXPERTS * sizeof(int), stream));
+
+    int count_blocks = (topk_total + BLOCK - 1) / BLOCK;
+    count_experts_kernel<<<count_blocks, BLOCK, 0, stream>>>(topk_idx_buf_, topk_total,
+                                                                    expert_counts_, NUM_EXPERTS);
     CHECK_CUDA(cudaGetLastError());
+
+    exclusive_scan_64_kernel<<<1, 64, 0, stream>>>(expert_counts_, expert_offsets_);
+    CHECK_CUDA(cudaGetLastError());    
+
+    int bucket_blocks = (topk_total + BLOCK - 1) / BLOCK;
+    bucket_fill_kernel<<<bucket_blocks, BLOCK, 0, stream>>>(topk_idx_buf_, topk_total,
+                                                                expert_offsets_,
+                                                                expert_cursors_,
+                                                                sorted_tok_k_,
+                                                                pos_of_tok_k_,
+                                                                NUM_EXPERTS);
+    CHECK_CUDA(cudaGetLastError());
+
+    int gather_blocks = static_cast<int>(((static_cast<size_t>(topk_total) * hidden_size) + BLOCK - 1) / BLOCK);
+    gather_x_routed_kernel<<<gather_blocks, BLOCK, 0, stream>>>(
+            x_flat.data(),
+            sorted_tok_k_,
+            x_routed_buf_,
+            topk_total,
+            static_cast<int>(hidden_size),
+            NUM_EXPERTS_PER_TOK,
+            num_tokens);
+    CHECK_CUDA(cudaGetLastError());
+
+    Tensor gate({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, gate_buf_, false, device_id_);
+    Tensor up({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, up_buf_, false, device_id_);
+
+    grouped_matmul_transposed(x_routed_buf_, w1_ptrs_, gate_buf_, expert_offsets_, expert_counts_,
+                                  topk_total, static_cast<int>(hidden_size), MOE_INTERMEDIATE_SIZE, stream);
+    grouped_matmul_transposed(x_routed_buf_, w3_ptrs_, up_buf_, expert_offsets_, expert_counts_,
+                                  topk_total, static_cast<int>(hidden_size), MOE_INTERMEDIATE_SIZE, stream);
+
+    Tensor gate_silu({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, gate_silu_buf_, false, device_id_);
+    tensor_ops::silu(gate, gate_silu, stream);
+
+    Tensor hidden({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, hidden_buf_, false, device_id_);
+    tensor_ops::mul(gate_silu, up, hidden, stream);
+
+    grouped_matmul_transposed(hidden_buf_, w2_ptrs_, y_routed_buf_, expert_offsets_, expert_counts_,
+                                  topk_total, MOE_INTERMEDIATE_SIZE, static_cast<int>(hidden_size), stream);
+
+    int scatter_blocks = ((size_t)num_tokens * hidden_size + BLOCK - 1) / BLOCK;
+    scatter_reduce_kernel<<<scatter_blocks, BLOCK, 0, stream>>>(
+        y_routed_buf_,
+        pos_of_tok_k_,
+        topk_weight_buf_,
+        y_flat.data(),
+        num_tokens,
+        static_cast<int>(hidden_size),
+        NUM_EXPERTS_PER_TOK);
+    CHECK_CUDA(cudaGetLastError());
+    
 
     if (y.data() != y_flat.data()) {
         CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(),

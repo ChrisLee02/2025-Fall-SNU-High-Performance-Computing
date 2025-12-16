@@ -33,7 +33,8 @@ private:
 // MLP Layer (Feed-Forward Network)
 class MLP {
 public:
-    MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file, int device_id);
+    MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file,
+        int device_id, bool allocate_buffers = true);
     ~MLP();
     void forward(const Tensor& x, Tensor& y, cudaStream_t stream);
     
@@ -43,6 +44,7 @@ public:
     
 private:
     int device_id_;
+    bool allocate_buffers_;
     Tensor w1_;  // up projection
     Tensor w3_;  // gate projection
     Tensor w2_;  // down projection
@@ -71,6 +73,17 @@ private:
     float* router_logits_buf_ = nullptr;
     int* topk_idx_buf_ = nullptr;
     float* topk_weight_buf_ = nullptr;
+    int* expert_counts_ = nullptr;
+    int* expert_offsets_ = nullptr;
+    int* expert_cursors_ = nullptr;
+    int* sorted_tok_k_ = nullptr;
+    int* pos_of_tok_k_ = nullptr;
+    float* x_routed_buf_ = nullptr;
+    float* gate_buf_ = nullptr;
+    float* up_buf_ = nullptr;
+    float* gate_silu_buf_ = nullptr;
+    float* hidden_buf_ = nullptr;
+    float* y_routed_buf_ = nullptr;
     float* gate_out_buf_ = nullptr;
     float* y_flat_buf_ = nullptr;
 };
