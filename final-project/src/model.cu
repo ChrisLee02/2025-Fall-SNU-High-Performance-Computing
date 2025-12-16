@@ -1022,7 +1022,9 @@ void LFM2Model::forward(const int* input_ids_host,
     const int microbatch_size = kMicrobatchSize;
     const int num_microbatches = num_samples / microbatch_size;
     if (num_microbatches > kMaxMicrobatches) {
-        fprintf(stderr, "Requested microbatches exceed preallocated buffers\n");
+        fprintf(stderr, "Error: num_microbatches (%d) exceeds kMaxMicrobatches (%d)\n",
+                num_microbatches, kMaxMicrobatches);
+        fprintf(stderr, "  num_samples: %d, microbatch_size: %d\n", num_samples, microbatch_size);
         exit(EXIT_FAILURE);
     }
 

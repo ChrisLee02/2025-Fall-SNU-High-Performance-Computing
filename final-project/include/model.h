@@ -13,6 +13,7 @@
 extern std::unique_ptr<ModelLoader> g_model_loader;
 
 // Maximum capacities used for persistent buffers
+constexpr int MAX_SAMPLES = 256;
 constexpr int MAX_BATCH_SIZE = 32;
 constexpr int MAX_SEQ_LEN = 16;
 constexpr int MAX_TOKENS = MAX_BATCH_SIZE * MAX_SEQ_LEN; // 512
@@ -29,7 +30,7 @@ private:
     static constexpr int kNumStages = 4;
     static constexpr int kLayersPerStage = NUM_HIDDEN_LAYERS / kNumStages;
     static constexpr int kMicrobatchSize = 2;
-    static constexpr int kMaxMicrobatches = MAX_BATCH_SIZE / kMicrobatchSize;
+    static constexpr int kMaxMicrobatches = MAX_SAMPLES / kMicrobatchSize;
 
     std::array<int, kNumStages> stage_devices_;
     std::array<cudaStream_t, kNumStages> stage_streams_{};

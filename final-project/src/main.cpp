@@ -203,15 +203,15 @@ int main(int argc, char* argv[]) {
     /* Call the main computation */
     
     
-    for(int i = 0; i < node_samples; i+=MAX_BATCH_SIZE) {
+    /* for(int i = 0; i < node_samples; i+=MAX_BATCH_SIZE) {
         model.forward(&inputs[i * seq_length], &outputs[i * VOCAB_SIZE], 
                       MAX_BATCH_SIZE, seq_length);
     }
     for(int i = 0; i<4; i++) {
         cudaSetDevice(i);
         CHECK_CUDA(cudaDeviceSynchronize());
-    }
-    // model.forward(inputs, outputs, node_samples, seq_length);
+    } */
+    model.forward(inputs, outputs, node_samples, seq_length);
     MPI_Barrier(MPI_COMM_WORLD);
 
     // Gather results to rank 0

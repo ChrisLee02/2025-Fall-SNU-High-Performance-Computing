@@ -39,14 +39,17 @@ __global__ void mul_scalar_kernel(const float* a, float b, float* c, size_t n) {
 
 __global__ void sigmoid_kernel(const float* x, float* y, size_t n) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) y[idx] = 1.0f / (1.0f + expf(-x[idx]));
+    if (idx < n){
+        y[idx] = 1.0f / (1.0f + expf(-x[idx]));
+    }
 }
 
 __global__ void silu_kernel(const float* x, float* y, size_t n) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) {
         float v = x[idx];
-        y[idx] = v / (1.0f + expf(-v));
+        float inv = 1.0f / (1.0f + expf(-v));
+        y[idx] = v * inv;
     }
 }
 
@@ -325,10 +328,10 @@ __global__ void softmax_kernel(const float* x, float* y, int inner_size) {
         }
         __syncthreads();
     }
-    float row_sum = sumbuf[0] + 1e-9f;
+    float row_sum_inv = 1.0f / (sumbuf[0] + 1e-9f);
 
     for (int j = threadIdx.x; j < inner_size; j += blockDim.x) {
-        y[row * inner_size + j] = expf(row_ptr[j] - row_max) / row_sum;
+        y[row * inner_size + j] = expf(row_ptr[j] - row_max) * row_sum_inv;
     }
 }
 
@@ -353,7 +356,9 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float* y,
         }
         __syncthreads();
     }
-    float rms_inv = 1/sqrtf(reduce[0] / hidden_size + eps);
+    float inv_hidden = 1.0f / hidden_size;
+    float mean_sq = reduce[0] * inv_hidden;
+    float rms_inv = 1.0f / sqrtf(mean_sq + eps);
     for (size_t i = threadIdx.x; i < hidden_size; i += blockDim.x) {
         y[row * hidden_size + i] = (row_ptr[i] * rms_inv) * weight[i];
     }
