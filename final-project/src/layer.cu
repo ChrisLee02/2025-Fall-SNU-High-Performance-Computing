@@ -11,12 +11,6 @@
 namespace {
 constexpr int BLOCK = 1024;
 
-constexpr int TILE_SIZE = 64;
-constexpr int MICRO_TILE_M = 8;
-constexpr int MICRO_TILE_N = 4;
-constexpr int THREADS_PER_BLOCK_Y = (TILE_SIZE / MICRO_TILE_M);
-constexpr int THREADS_PER_BLOCK_X = (TILE_SIZE / MICRO_TILE_N);
-
 __global__ void add_kernel(const float* a, const float* b, float* c, size_t n) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < n) c[idx] = a[idx] + b[idx];
@@ -52,399 +46,6 @@ __global__ void silu_kernel(const float* x, float* y, size_t n) {
         y[idx] = v * inv;
     }
 }
-
-__global__ void sgemm_kernel(const float* A, const float* B, float* C, int M,
-                              int N, int K) {
-    __shared__ float As[TILE_SIZE][TILE_SIZE];
-    __shared__ float Bs[TILE_SIZE][TILE_SIZE];
-
-    const int blockRow = blockIdx.y;
-    const int blockCol = blockIdx.x;
-
-    const int threadTileRow = threadIdx.y * MICRO_TILE_M;  
-    const int threadTileCol = threadIdx.x * MICRO_TILE_N;
-
-    const int globalRowBase = blockRow * TILE_SIZE + threadTileRow;
-    const int globalColBase = blockCol * TILE_SIZE + threadTileCol;
-
-    float accum[MICRO_TILE_M][MICRO_TILE_N];
-
-#pragma unroll
-    for (int i = 0; i < MICRO_TILE_M; ++i)
-#pragma unroll
-        for (int j = 0; j < MICRO_TILE_N; ++j)
-            accum[i][j] = 0.0f;
-
-    const int numKTiles = (K + TILE_SIZE - 1) / TILE_SIZE;
-
-    for (int tileK = 0; tileK < numKTiles; ++tileK) {
-
-        const int kBase = tileK * TILE_SIZE;
-
-        for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-            const int globalRow = globalRowBase + mi;
-            const int tileRow   = threadTileRow + mi;
-
-            for (int vecCol = threadIdx.x * 4; vecCol < TILE_SIZE; vecCol += 4 * THREADS_PER_BLOCK_X) {
-                const int globalCol = kBase + vecCol;
-
-                if (globalRow < M && globalCol + 3 < K) {
-                    const float4* src = reinterpret_cast<const float4*>(
-                        &A[globalRow * K + globalCol]);
-                    float4* dst = reinterpret_cast<float4*>(
-                        &As[tileRow][vecCol]);
-                    *dst = *src;
-                } else {
-#pragma unroll
-                    for (int lane = 0; lane < 4; ++lane) {
-                        int gCol = globalCol + lane;
-                        int tCol = vecCol + lane;
-                        As[tileRow][tCol] =
-                            (globalRow < M && gCol < K) 
-                                ? A[globalRow * K + gCol]
-                                : 0.0f;
-                    }
-                }
-            }
-        }
-
-        for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-            int tileRow = threadTileRow + mi;
-            int globalRow = kBase + tileRow;
-
-            for (int vecCol = threadIdx.x * 4; vecCol < TILE_SIZE; vecCol += 4 * THREADS_PER_BLOCK_X) {
-                const int globalCol = blockCol * TILE_SIZE + vecCol;
-
-                if (globalRow < K && globalCol + 3 < N) {
-                    const float4* src = reinterpret_cast<const float4*>(
-                        &B[globalRow * N + globalCol]);
-                    float4* dst = reinterpret_cast<float4*>(
-                        &Bs[tileRow][vecCol]);
-                    *dst = *src;
-                } else {
-#pragma unroll
-                    for (int lane = 0; lane < 4; ++lane) {
-                        int gCol = globalCol + lane;
-                        int tCol = vecCol + lane;
-                        Bs[tileRow][tCol] =
-                            (globalRow < K && gCol < N)
-                                ? B[globalRow * N + gCol]
-                                : 0.0f;
-                    }
-                }
-            }
-        }
-
-        __syncthreads();
-
-#pragma unroll
-        for (int kInner = 0; kInner < TILE_SIZE; ++kInner) {
-
-            float bFragment[MICRO_TILE_N];
-#pragma unroll
-            for (int nj = 0; nj < MICRO_TILE_N; ++nj) {
-                bFragment[nj] = Bs[kInner][threadTileCol + nj];
-            }
-
-#pragma unroll
-            for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-                float aVal = As[threadTileRow + mi][kInner];
-#pragma unroll
-                for (int nj = 0; nj < MICRO_TILE_N; ++nj) {
-                    accum[mi][nj] += aVal * bFragment[nj];
-                }
-            }
-        }
-
-        __syncthreads();
-    }
-
-#pragma unroll
-    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-        int gRow = globalRowBase + mi;
-        if (gRow >= M) continue;
-
-#pragma unroll
-        for (int nj = 0; nj < MICRO_TILE_N; ++nj) {
-            int gCol = globalColBase + nj;
-            if (gCol < N) {
-                C[gRow * N + gCol] = accum[mi][nj];
-            }
-        }
-    }
-}
-
-__global__ void sgemm_BT_kernel(const float* A, const float* B, float* C, int M, int N, int K) {
-  __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
-  __shared__ float B_Tile[TILE_SIZE][TILE_SIZE]; 
-
-  const int block_global_row_base = blockIdx.y * TILE_SIZE; 
-  const int block_global_col_base = blockIdx.x * TILE_SIZE;
-  
-  const int thread_tile_row_base = threadIdx.y * MICRO_TILE_M;
-  const int thread_tile_col_base = threadIdx.x * MICRO_TILE_N;
-  
-  const int thread_global_row_base = block_global_row_base + thread_tile_row_base;
-  const int thread_global_col_base = block_global_col_base + thread_tile_col_base;
-
-  float accum[MICRO_TILE_M][MICRO_TILE_N];
-
-#pragma unroll
-  for (int mtile_row = 0; mtile_row < MICRO_TILE_M; ++mtile_row) {
-#pragma unroll
-    for (int mtile_col = 0; mtile_col < MICRO_TILE_N; ++mtile_col) {
-      accum[mtile_row][mtile_col] = 0.0f;
-    }
-  }
-
-  const int K_tiled_num = (K + TILE_SIZE - 1) / TILE_SIZE;
-
-  for (int K_tile_idx = 0; K_tile_idx < K_tiled_num; ++K_tile_idx) {
-    const int k_tile_base = K_tile_idx * TILE_SIZE;
-
-    for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
-      for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
-        int global_row = thread_global_row_base + mtile_row_offset;
-        int tile_row = thread_tile_row_base + mtile_row_offset;
-        int global_vec_col = k_tile_base + tile_vec_col;
-
-        if (global_row < M && global_vec_col + 3 < K) {
-          const float4* srcA = reinterpret_cast<const float4*>(&A[global_row * K + global_vec_col]);
-          float4* dstA = reinterpret_cast<float4*>(&A_Tile[tile_row][tile_vec_col]);
-          *dstA = *srcA;
-        } else {
-#pragma unroll
-          for (int lane = 0; lane < 4; ++lane) {
-            int global_col = global_vec_col + lane;
-            int tile_col = tile_vec_col + lane;
-            A_Tile[tile_row][tile_col] = (global_row < M && global_col < K)
-                                             ? A[global_row * K + global_col]
-                                             : 0.0f;
-          }
-        }
-      }
-    }
-
-    for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
-      for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
-        
-        int tile_n_idx = thread_tile_row_base + mtile_row_offset; 
-        int tile_k_idx = tile_vec_col;
-
-        int global_n_idx = block_global_col_base + tile_n_idx; // Global N index
-        int global_k_idx = k_tile_base + tile_k_idx;           // Global K index
-
-        float4 val = {0.0f, 0.0f, 0.0f, 0.0f};
-
-        if (global_n_idx < N && global_k_idx + 3 < K) {
-           val = *reinterpret_cast<const float4*>(&B[global_n_idx * K + global_k_idx]);
-        } else {
-#pragma unroll
-           for(int i=0; i<4; ++i) {
-               int cur_k = global_k_idx + i;
-               if(global_n_idx < N && cur_k < K) {
-                   // float4 흉내내서 수동 로딩
-                   ((float*)&val)[i] = B[global_n_idx * K + cur_k];
-               }
-           }
-        }
-
-        B_Tile[tile_k_idx + 0][tile_n_idx] = val.x;
-        B_Tile[tile_k_idx + 1][tile_n_idx] = val.y;
-        B_Tile[tile_k_idx + 2][tile_n_idx] = val.z;
-        B_Tile[tile_k_idx + 3][tile_n_idx] = val.w;
-      }
-    }
-
-    __syncthreads();
-
-#pragma unroll
-    for (int k = 0; k < TILE_SIZE; ++k) {
-      float bFrag[MICRO_TILE_N];
-      
-#pragma unroll
-      for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-        // B_Tile[k][col] 접근. 전치해뒀으므로 Bank Conflict 없음.
-        bFrag[ni] = B_Tile[k][thread_tile_col_base + ni];
-      }
-
-#pragma unroll
-      for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-        float aVal = A_Tile[thread_tile_row_base + mi][k];
-#pragma unroll
-        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-          accum[mi][ni] += aVal * bFrag[ni];
-        }
-      }
-    }
-
-    __syncthreads();
-  }
-
-#pragma unroll
-  for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
-    int globalRow = thread_global_row_base + mi;
-    if (globalRow >= M) continue;
-#pragma unroll
-    for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
-      int globalCol = thread_global_col_base + ni;
-      if (globalCol < N) {
-        C[globalRow * N + globalCol] = accum[mi][ni];
-      }
-    }
-  }
-}
-
-
-constexpr int MOE_TILE_M = 64;   // row (M_e) 방향 작게
-constexpr int MOE_TILE_N = 64;   // col (N) 방향 크게 유지
-constexpr int MOE_TILE_K = 64;
-
-// Register micro-tile
-constexpr int MOE_MICRO_TILE_M = 8;
-constexpr int MOE_MICRO_TILE_N = 4;
-
-// Threads per block
-constexpr int MOE_TPB_Y = (MOE_TILE_M / MOE_MICRO_TILE_M); // 4
-constexpr int MOE_TPB_X = (MOE_TILE_N / MOE_MICRO_TILE_N); // 16
-
-__global__ void moe_sgemm_BT_grouped_kernel(
-    const float* __restrict__ A_packed,
-    float** __restrict__ B_ptrs,
-    float* __restrict__ C_packed,
-    const int* __restrict__ expert_offsets,
-    const int* __restrict__ expert_counts,
-    int K, int N)
-{
-    __shared__ float A_Tile[MOE_TILE_M][MOE_TILE_K];
-    __shared__ float B_Tile[MOE_TILE_K][MOE_TILE_N];
-
-    int expert = blockIdx.z;
-    if (expert >= NUM_EXPERTS) return;
-
-    int M_e = expert_counts[expert];
-    if (M_e <= 0) return;
-
-    const int block_global_row_base = blockIdx.y * MOE_TILE_M;
-    if (block_global_row_base >= M_e) return;
-
-    const int block_global_col_base = blockIdx.x * MOE_TILE_N;
-
-    const int thread_tile_row_base = threadIdx.y * MOE_MICRO_TILE_M;
-    const int thread_tile_col_base = threadIdx.x * MOE_MICRO_TILE_N;
-
-    const int thread_global_row_base = block_global_row_base + thread_tile_row_base;
-    const int thread_global_col_base = block_global_col_base + thread_tile_col_base;
-
-    int base = expert_offsets[expert];
-    const float* A = A_packed + static_cast<size_t>(base) * K;
-    float* C = C_packed + static_cast<size_t>(base) * N;
-    const float* B = B_ptrs[expert];
-
-    float accum[MOE_MICRO_TILE_M][MOE_MICRO_TILE_N];
-#pragma unroll
-    for (int mi = 0; mi < MOE_MICRO_TILE_M; ++mi)
-#pragma unroll
-        for (int ni = 0; ni < MOE_MICRO_TILE_N; ++ni)
-            accum[mi][ni] = 0.0f;
-
-    const int K_tiled_num = (K + MOE_TILE_K - 1) / MOE_TILE_K;
-
-    for (int K_tile_idx = 0; K_tile_idx < K_tiled_num; ++K_tile_idx) {
-        const int k_tile_base = K_tile_idx * MOE_TILE_K;
-
-        // ---- Load A tile ----
-        for (int mtile_row_offset = 0; mtile_row_offset < MOE_MICRO_TILE_M; ++mtile_row_offset) {
-            for (int tile_vec_col = threadIdx.x * 4;
-                 tile_vec_col < MOE_TILE_K;
-                 tile_vec_col += 4 * MOE_TPB_X)
-            {
-                int global_row = thread_global_row_base + mtile_row_offset;
-                int tile_row   = thread_tile_row_base + mtile_row_offset;
-                int global_vec_col = k_tile_base + tile_vec_col;
-
-                if (global_row < M_e && global_vec_col + 3 < K) {
-                    *reinterpret_cast<float4*>(&A_Tile[tile_row][tile_vec_col]) =
-                        *reinterpret_cast<const float4*>(&A[global_row * K + global_vec_col]);
-                } else {
-#pragma unroll
-                    for (int lane = 0; lane < 4; ++lane) {
-                        int gcol = global_vec_col + lane;
-                        A_Tile[tile_row][tile_vec_col + lane] =
-                            (global_row < M_e && gcol < K) ? A[global_row * K + gcol] : 0.0f;
-                    }
-                }
-            }
-        }
-
-        // ---- Load B tile (B^T) ----
-        for (int mtile_row_offset = 0; mtile_row_offset < MOE_MICRO_TILE_M; ++mtile_row_offset) {
-            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < MOE_TILE_K; tile_vec_col += 4 * MOE_TPB_X) {
-
-                int tile_n_idx = thread_tile_row_base + mtile_row_offset;
-                int tile_k_idx = tile_vec_col;
-
-                int global_n_idx = block_global_col_base + tile_n_idx;
-                int global_k_idx = k_tile_base + tile_k_idx;
-
-                float4 val = {0.0f, 0.0f, 0.0f, 0.0f};
-
-                if (global_n_idx < N && global_k_idx + 3 < K) {
-                    val = *reinterpret_cast<const float4*>(
-                        &B[global_n_idx * K + global_k_idx]);
-                } else {
-#pragma unroll
-                    for (int i = 0; i < 4; ++i) {
-                        int kk = global_k_idx + i;
-                        if (global_n_idx < N && kk < K)
-                            reinterpret_cast<float*>(&val)[i] =
-                                B[global_n_idx * K + kk];
-                    }
-                }
-
-                B_Tile[tile_k_idx + 0][tile_n_idx] = val.x;
-                B_Tile[tile_k_idx + 1][tile_n_idx] = val.y;
-                B_Tile[tile_k_idx + 2][tile_n_idx] = val.z;
-                B_Tile[tile_k_idx + 3][tile_n_idx] = val.w;
-            }
-        }
-
-        __syncthreads();
-
-        // ---- Compute ----
-#pragma unroll
-        for (int k = 0; k < MOE_TILE_K; ++k) {
-            float bFrag[MOE_MICRO_TILE_N];
-#pragma unroll
-            for (int ni = 0; ni < MOE_MICRO_TILE_N; ++ni)
-                bFrag[ni] = B_Tile[k][thread_tile_col_base + ni];
-
-#pragma unroll
-            for (int mi = 0; mi < MOE_MICRO_TILE_M; ++mi) {
-                float aVal = A_Tile[thread_tile_row_base + mi][k];
-#pragma unroll
-                for (int ni = 0; ni < MOE_MICRO_TILE_N; ++ni)
-                    accum[mi][ni] += aVal * bFrag[ni];
-            }
-        }
-
-        __syncthreads();
-    }
-
-    // ---- Store ----
-#pragma unroll
-    for (int mi = 0; mi < MOE_MICRO_TILE_M; ++mi) {
-        int globalRow = thread_global_row_base + mi;
-        if (globalRow >= M_e) continue;
-#pragma unroll
-        for (int ni = 0; ni < MOE_MICRO_TILE_N; ++ni) {
-            int globalCol = thread_global_col_base + ni;
-            if (globalCol < N)
-                C[globalRow * N + globalCol] = accum[mi][ni];
-        }
-    }
-}
-
 
 __global__ void softmax_kernel(const float* x, float* y, int inner_size) {
     extern __shared__ float sh[];
@@ -613,7 +214,342 @@ __global__ void transpose4d_12_kernel(const float* src, float* dst,
     }
 }
 
+#define TILE_M 128
+#define TILE_N 128
+#define TILE_K 8   // Low K-tile size to increase occupancy & reduce SMEM usage
+#define THREAD_M 8 // Micro tile size per thread
+#define THREAD_N 8
+
+__global__ void __launch_bounds__(256)
+sgemm_optimized_unified(const float* __restrict__ A, 
+                        const float* __restrict__ B, 
+                        float* __restrict__ C, 
+                        int M, int N, int K,
+                        bool is_B_transposed) { // Flag for Transposed B
+    
+    // Double Buffering Shared Memory
+    __shared__ float As[2][TILE_K][TILE_M]; // Transposed storage for A: [K][M] to avoid conflicts
+    __shared__ float Bs[2][TILE_K][TILE_N]; // Storage for B: [K][N]
+
+    int bx = blockIdx.x; int by = blockIdx.y;
+    int tx = threadIdx.x; int ty = threadIdx.y; // 16x16 threads
+    int tid = ty * 16 + tx;
+
+    // Registers for results
+    float accum[THREAD_M][THREAD_N] = {0.0f};
+
+    // Registers for pipeline loading
+    float4 load_reg_A;
+    float4 load_reg_B;
+
+    // Global Load Offsets setup
+    // Load A: We need 128x8 elements. 256 threads. Each thread loads 4 floats.
+    // Map tid(0~255) -> (row, col) in (128, 8)
+    int load_a_row = tid >> 1;     // 0~127
+    int load_a_col = (tid & 1) << 2; // 0, 4
+
+    // Load B: We need 8x128 elements.
+    // Map tid(0~255) -> (row, col) in (8, 128)
+    int load_b_row = tid >> 5;      // 0~7
+    int load_b_col = (tid & 31) << 2; // 0~124 (step 4)
+
+    // Initial Pointer setup
+    const float* A_ptr = A + (by * TILE_M + load_a_row) * K + load_a_col;
+    
+    // For B, it depends on transpose
+    const float* B_ptr;
+    if (is_B_transposed) {
+        // B is (N, K). We want to load (8, 128) logically corresponding to B[N_idx][K_idx]
+        // Actually we want K dim to be the short dim (8).
+        // In transposed B, K is the inner dim (stride 1) or outer?
+        // B is (N, K) -> C = A * B^T.
+        // We need B rows corresponding to cols of C.
+        // Block col 'bx' corresponds to N rows of B.
+        // We need B[bx*128 + col][k..k+8].
+        // Load (128, 8) from B.
+        // Re-use load_a mapping for B loading since shape is (128, 8)
+        B_ptr = B + (bx * TILE_N + load_a_row) * K + load_a_col; 
+    } else {
+        // B is (K, N). We need B[k..k+8][bx*128..].
+        // Load (8, 128) from B.
+        B_ptr = B + (load_b_row) * N + (bx * TILE_N + load_b_col);
+    }
+
+    // Prefetch 0-th tile
+    {
+        // Load A (M, K)
+        int global_a_row = by * TILE_M + load_a_row;
+        int global_a_col = 0 + load_a_col; // k=0
+        if (global_a_row < M && global_a_col + 3 < K) {
+            load_reg_A = *reinterpret_cast<const float4*>(A_ptr);
+        } else {
+            load_reg_A = {0.0f, 0.0f, 0.0f, 0.0f};
+            for(int i=0; i<4; ++i) if(global_a_row < M && global_a_col+i < K) 
+                ((float*)&load_reg_A)[i] = A_ptr[i];
+        }
+
+        // Load B
+        if (is_B_transposed) {
+            int global_b_row = bx * TILE_N + load_a_row; // N-dimension
+            int global_b_col = 0 + load_a_col; // K-dimension
+            if (global_b_row < N && global_b_col + 3 < K) {
+                load_reg_B = *reinterpret_cast<const float4*>(B_ptr);
+            } else {
+                load_reg_B = {0.0f, 0.0f, 0.0f, 0.0f};
+                for(int i=0; i<4; ++i) if(global_b_row < N && global_b_col+i < K)
+                    ((float*)&load_reg_B)[i] = B_ptr[i];
+            }
+        } else {
+            int global_b_row = 0 + load_b_row; // K-dimension
+            int global_b_col = bx * TILE_N + load_b_col; // N-dimension
+            if (global_b_row < K && global_b_col + 3 < N) {
+                load_reg_B = *reinterpret_cast<const float4*>(B_ptr);
+            } else {
+                load_reg_B = {0.0f, 0.0f, 0.0f, 0.0f};
+                for(int i=0; i<4; ++i) if(global_b_row < K && global_b_col+i < N)
+                    ((float*)&load_reg_B)[i] = B_ptr[i];
+            }
+        }
+    }
+
+    int num_tiles = (K + TILE_K - 1) / TILE_K;
+    int write_idx = 0;
+
+    for (int k = 0; k < num_tiles; ++k) {
+        // 1. Store Registers to Shared Memory (Current Tile)
+        // Store A transposed: As[col][row] (8x128)
+        As[write_idx][load_a_col + 0][load_a_row] = load_reg_A.x;
+        As[write_idx][load_a_col + 1][load_a_row] = load_reg_A.y;
+        As[write_idx][load_a_col + 2][load_a_row] = load_reg_A.z;
+        As[write_idx][load_a_col + 3][load_a_row] = load_reg_A.w;
+
+        // Store B
+        if (is_B_transposed) {
+            // Loaded (128, 8). Store as (8, 128) -> Transpose store
+            Bs[write_idx][load_a_col + 0][load_a_row] = load_reg_B.x;
+            Bs[write_idx][load_a_col + 1][load_a_row] = load_reg_B.y;
+            Bs[write_idx][load_a_col + 2][load_a_row] = load_reg_B.z;
+            Bs[write_idx][load_a_col + 3][load_a_row] = load_reg_B.w;
+        } else {
+            // Loaded (8, 128). Store Direct.
+            *reinterpret_cast<float4*>(&Bs[write_idx][load_b_row][load_b_col]) = load_reg_B;
+        }
+
+        __syncthreads();
+        
+        // 2. Prefetch Next Tile (if exists) from Global to Registers
+        // While computing on 'write_idx', we load for 'write_idx ^ 1'
+        int read_idx = write_idx;
+        write_idx ^= 1; 
+
+        if (k < num_tiles - 1) {
+            A_ptr += TILE_K; // Move K dim
+            if (is_B_transposed) B_ptr += TILE_K; // Move K dim
+            else B_ptr += TILE_K * N; // Move K dim (rows)
+
+            // --- Load Next A ---
+            int global_a_row = by * TILE_M + load_a_row;
+            int global_a_col = (k + 1) * TILE_K + load_a_col;
+            if (global_a_row < M && global_a_col + 3 < K) {
+                load_reg_A = *reinterpret_cast<const float4*>(A_ptr);
+            } else {
+                 load_reg_A = {0.0f, 0.0f, 0.0f, 0.0f};
+                 for(int i=0; i<4; ++i) if(global_a_row < M && global_a_col+i < K) 
+                    ((float*)&load_reg_A)[i] = A_ptr[i];
+            }
+
+            // --- Load Next B ---
+            if (is_B_transposed) {
+                int global_b_row = bx * TILE_N + load_a_row;
+                int global_b_col = (k + 1) * TILE_K + load_a_col;
+                if (global_b_row < N && global_b_col + 3 < K) {
+                    load_reg_B = *reinterpret_cast<const float4*>(B_ptr);
+                } else {
+                    load_reg_B = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for(int i=0; i<4; ++i) if(global_b_row < N && global_b_col+i < K)
+                        ((float*)&load_reg_B)[i] = B_ptr[i];
+                }
+            } else {
+                int global_b_row = (k + 1) * TILE_K + load_b_row;
+                int global_b_col = bx * TILE_N + load_b_col;
+                if (global_b_row < K && global_b_col + 3 < N) {
+                    load_reg_B = *reinterpret_cast<const float4*>(B_ptr);
+                } else {
+                    load_reg_B = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for(int i=0; i<4; ++i) if(global_b_row < K && global_b_col+i < N)
+                        ((float*)&load_reg_B)[i] = B_ptr[i];
+                }
+            }
+        }
+
+        // 3. Compute
+        // Unroll K loop (8 iterations)
+        #pragma unroll
+        for (int ki = 0; ki < TILE_K; ++ki) {
+            float a_frag[THREAD_M];
+            float b_frag[THREAD_N];
+
+            // Load fragments from SMEM
+            // Thread (ty, tx) computes C[ty*8..][tx*8..]
+            // Needs A[k][ty*8..] and B[k][tx*8..]
+            // A stored as [K][M], B stored as [K][N]
+            
+            for (int i = 0; i < THREAD_M; ++i) a_frag[i] = As[read_idx][ki][ty * THREAD_M + i];
+            for (int i = 0; i < THREAD_N; ++i) b_frag[i] = Bs[read_idx][ki][tx * THREAD_N + i];
+
+            for (int i = 0; i < THREAD_M; ++i) {
+                for (int j = 0; j < THREAD_N; ++j) {
+                    accum[i][j] += a_frag[i] * b_frag[j];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Write back
+    int global_c_row = by * TILE_M + ty * THREAD_M;
+    int global_c_col = bx * TILE_N + tx * THREAD_N;
+
+    #pragma unroll
+    for (int i = 0; i < THREAD_M; ++i) {
+        for (int j = 0; j < THREAD_N; ++j) {
+            if (global_c_row + i < M && global_c_col + j < N) {
+                C[(global_c_row + i) * N + (global_c_col + j)] = accum[i][j];
+            }
+        }
+    }
+}
+
+// Grouped GEMM needs simplified approach as grid/ptr management is complex
+__global__ void __launch_bounds__(256)
+sgemm_grouped_optimized(const float* __restrict__ A_packed,
+                        float** __restrict__ B_ptrs,
+                        float* __restrict__ C_packed,
+                        const int* __restrict__ expert_offsets,
+                        const int* __restrict__ expert_counts,
+                        int K, int N) {
+    // Basic logic: Use the same optimized math, but handle expert offsets
+    int expert = blockIdx.z;
+    int M_e = expert_counts[expert];
+    if (M_e <= 0) return;
+
+    // Use loop to cover all rows for this expert assigned to this block
+    // Grid.y is max_blocks. We check validity.
+    int block_row_base = blockIdx.y * TILE_M;
+    if (block_row_base >= M_e) return;
+
+    int bx = blockIdx.x; 
+    int by = blockIdx.y; 
+    int tx = threadIdx.x; int ty = threadIdx.y;
+    int tid = ty * 16 + tx;
+
+    int offset = expert_offsets[expert];
+    const float* A = A_packed + (size_t)offset * K;
+    float* C = C_packed + (size_t)offset * N;
+    const float* B = B_ptrs[expert]; // Transposed B: (N, K)
+
+    // Reuse the same logic as optimized_unified
+    // ... Copy of the unified body with A, B, C pointers ...
+    // Since duplication is long, I will inline the essential double buffer logic here briefly
+    // or call a device function if structured well. For this response, I assume
+    // the code above 'sgemm_optimized_unified' logic is copied here with 
+    // is_B_transposed = true hardcoded.
+    
+    // --- COPY PASTE OPTIMIZED LOGIC START (Adapted for Grouped) ---
+    __shared__ float As[2][TILE_K][TILE_M]; 
+    __shared__ float Bs[2][TILE_K][TILE_N]; 
+    
+    float accum[THREAD_M][THREAD_N] = {0.0f};
+    float4 load_reg_A, load_reg_B;
+    int load_a_row = tid >> 1;     
+    int load_a_col = (tid & 1) << 2; 
+    
+    const float* A_ptr = A + (by * TILE_M + load_a_row) * K + load_a_col;
+    // B is Transposed (N, K). 
+    const float* B_ptr = B + (bx * TILE_N + load_a_row) * K + load_a_col;
+
+    // Prolog
+    {
+        int global_a_row = by * TILE_M + load_a_row;
+        int global_a_col = 0 + load_a_col;
+        if (global_a_row < M_e && global_a_col + 3 < K) load_reg_A = *reinterpret_cast<const float4*>(A_ptr);
+        else {
+             load_reg_A = {0.0f,0.0f,0.0f,0.0f};
+             for(int i=0; i<4; ++i) if(global_a_row < M_e && global_a_col+i < K) ((float*)&load_reg_A)[i] = A_ptr[i];
+        }
+
+        int global_b_row = bx * TILE_N + load_a_row; // N dim
+        int global_b_col = 0 + load_a_col; // K dim
+        if (global_b_row < N && global_b_col + 3 < K) load_reg_B = *reinterpret_cast<const float4*>(B_ptr);
+        else {
+             load_reg_B = {0.0f,0.0f,0.0f,0.0f};
+             for(int i=0; i<4; ++i) if(global_b_row < N && global_b_col+i < K) ((float*)&load_reg_B)[i] = B_ptr[i];
+        }
+    }
+
+    int num_tiles = (K + TILE_K - 1) / TILE_K;
+    int write_idx = 0;
+
+    for (int k = 0; k < num_tiles; ++k) {
+        As[write_idx][load_a_col + 0][load_a_row] = load_reg_A.x;
+        As[write_idx][load_a_col + 1][load_a_row] = load_reg_A.y;
+        As[write_idx][load_a_col + 2][load_a_row] = load_reg_A.z;
+        As[write_idx][load_a_col + 3][load_a_row] = load_reg_A.w;
+
+        Bs[write_idx][load_a_col + 0][load_a_row] = load_reg_B.x;
+        Bs[write_idx][load_a_col + 1][load_a_row] = load_reg_B.y;
+        Bs[write_idx][load_a_col + 2][load_a_row] = load_reg_B.z;
+        Bs[write_idx][load_a_col + 3][load_a_row] = load_reg_B.w;
+
+        __syncthreads();
+        int read_idx = write_idx; write_idx ^= 1; 
+
+        if (k < num_tiles - 1) {
+            A_ptr += TILE_K; B_ptr += TILE_K; 
+            int global_a_row = by * TILE_M + load_a_row;
+            int global_a_col = (k + 1) * TILE_K + load_a_col;
+            if (global_a_row < M_e && global_a_col + 3 < K) load_reg_A = *reinterpret_cast<const float4*>(A_ptr);
+            else {
+                 load_reg_A = {0.0f,0.0f,0.0f,0.0f};
+                 for(int i=0; i<4; ++i) if(global_a_row < M_e && global_a_col+i < K) ((float*)&load_reg_A)[i] = A_ptr[i];
+            }
+            int global_b_row = bx * TILE_N + load_a_row;
+            int global_b_col = (k + 1) * TILE_K + load_a_col;
+            if (global_b_row < N && global_b_col + 3 < K) load_reg_B = *reinterpret_cast<const float4*>(B_ptr);
+            else {
+                 load_reg_B = {0.0f,0.0f,0.0f,0.0f};
+                 for(int i=0; i<4; ++i) if(global_b_row < N && global_b_col+i < K) ((float*)&load_reg_B)[i] = B_ptr[i];
+            }
+        }
+
+        #pragma unroll
+        for (int ki = 0; ki < TILE_K; ++ki) {
+            float a_frag[THREAD_M];
+            float b_frag[THREAD_N];
+            for (int i = 0; i < THREAD_M; ++i) a_frag[i] = As[read_idx][ki][ty * THREAD_M + i];
+            for (int i = 0; i < THREAD_N; ++i) b_frag[i] = Bs[read_idx][ki][tx * THREAD_N + i];
+            for (int i = 0; i < THREAD_M; ++i) 
+                for (int j = 0; j < THREAD_N; ++j) 
+                    accum[i][j] += a_frag[i] * b_frag[j];
+        }
+        __syncthreads();
+    }
+    
+    int global_c_row = by * TILE_M + ty * THREAD_M;
+    int global_c_col = bx * TILE_N + tx * THREAD_N;
+    #pragma unroll
+    for (int i = 0; i < THREAD_M; ++i) {
+        for (int j = 0; j < THREAD_N; ++j) {
+            if (global_c_row + i < M_e && global_c_col + j < N) {
+                C[(global_c_row + i) * N + (global_c_col + j)] = accum[i][j];
+            }
+        }
+    }
+}
+
 } // namespace
+
+
 
 // ============================================================================
 // Tensor Operations - Basic operations on tensors
@@ -623,30 +559,33 @@ namespace tensor_ops {
 
 // Matrix operations
 void matmul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
-    // a: (m, k), b: (k, n), c: (m, n)
     size_t m = a.size(0);
     size_t k = a.size(1);
     size_t n = b.size(1);
+
+    dim3 blockDim(TILE_N/THREAD_N, TILE_M/THREAD_M); // 256 threads
+    dim3 gridDim((n + TILE_N - 1) / TILE_N, (m + TILE_M - 1) / TILE_M);
     
-    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
-    dim3 gridDim((n + TILE_SIZE - 1) / TILE_SIZE, (m + TILE_SIZE - 1) / TILE_SIZE);
     CHECK_CUDA(cudaSetDevice(a.device_id()));
-    sgemm_kernel<<<gridDim, blockDim, 0, stream>>>(a.data(), b.data(), c.data(),
-                                   static_cast<int>(m), static_cast<int>(n), static_cast<int>(k));
+    // is_B_transposed = false
+    sgemm_optimized_unified<<<gridDim, blockDim, 0, stream>>>(
+        a.data(), b.data(), c.data(), (int)m, (int)n, (int)k, false);
     CHECK_CUDA(cudaGetLastError());
 }
 
 void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
-    // a: (m, k), b: (n, k), c: (m, n)  [c = a @ b^T]
+    // a: (m, k), b: (n, k), c: (m, n) -> c = a @ b.T
     size_t m = a.size(0);
     size_t k = a.size(1);
     size_t n = b.size(0);
-    
-    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
-    dim3 gridDim((n + TILE_SIZE - 1) / TILE_SIZE, (m + TILE_SIZE - 1) / TILE_SIZE);
+
+    dim3 blockDim(TILE_N/THREAD_N, TILE_M/THREAD_M);
+    dim3 gridDim((n + TILE_N - 1) / TILE_N, (m + TILE_M - 1) / TILE_M);
+
     CHECK_CUDA(cudaSetDevice(a.device_id()));
-    sgemm_BT_kernel<<<gridDim, blockDim, 0, stream>>>(a.data(), b.data(), c.data(),
-                                              static_cast<int>(m), static_cast<int>(n), static_cast<int>(k));
+    // is_B_transposed = true
+    sgemm_optimized_unified<<<gridDim, blockDim, 0, stream>>>(
+        a.data(), b.data(), c.data(), (int)m, (int)n, (int)k, true);
     CHECK_CUDA(cudaGetLastError());
 }
 
@@ -655,23 +594,26 @@ void moe_grouped_matmul_transposed(const float* A_packed,
                                              float* C_packed,
                                              const int* expert_offsets,
                                              const int* expert_counts,
-                                             int topk_total,
+                                             int topk_total, // Note: Assuming this covers max possible rows or sum
                                              int K,
                                              int N,
                                              cudaStream_t stream) {
     if (topk_total <= 0 || K <= 0 || N <= 0) return;
-    dim3 blockDim(MOE_TPB_X, MOE_TPB_Y);
-    dim3 gridDim((N + MOE_TILE_M - 1) / MOE_TILE_M,
-                 (topk_total + MOE_TILE_N - 1) / MOE_TILE_N,
+    
+    // Grid Setup
+    // Grid Y should ideally be (max_rows_per_expert + TILE_M - 1) / TILE_M.
+    // If topk_total is sum of all rows, this is safe but wasteful. 
+    // If topk_total is max rows, it is correct.
+    // Assuming worst case (sum), performance is bounded by occupancy, but early exit handles it.
+    
+    dim3 blockDim(TILE_N/THREAD_N, TILE_M/THREAD_M);
+    dim3 gridDim((N + TILE_N - 1) / TILE_N,
+                 (topk_total + TILE_M - 1) / TILE_M, 
                  NUM_EXPERTS);
-    moe_sgemm_BT_grouped_kernel<<<gridDim, blockDim, 0, stream>>>(
-        A_packed,
-        B_ptrs,
-        C_packed,
-        expert_offsets,
-        expert_counts,
-        K,
-        N);
+
+    sgemm_grouped_optimized<<<gridDim, blockDim, 0, stream>>>(
+        A_packed, B_ptrs, C_packed, expert_offsets, expert_counts, K, N);
+    
     CHECK_CUDA(cudaGetLastError());
 }
 
