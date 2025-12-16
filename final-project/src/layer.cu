@@ -353,9 +353,9 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float* y,
         }
         __syncthreads();
     }
-    float rms = sqrtf(reduce[0] / hidden_size + eps);
+    float rms_inv = 1/sqrtf(reduce[0] / hidden_size + eps);
     for (size_t i = threadIdx.x; i < hidden_size; i += blockDim.x) {
-        y[row * hidden_size + i] = (row_ptr[i] / rms) * weight[i];
+        y[row * hidden_size + i] = (row_ptr[i] * rms_inv) * weight[i];
     }
 }
 
