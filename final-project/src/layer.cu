@@ -296,27 +296,43 @@ __global__ void sgemm_BT_kernel(const float* A, const float* B, float* C, int M,
 }
 
 
-__global__ void sgemm_BT_grouped_kernel(const float* __restrict__ A_packed,
-                                        float** __restrict__ B_ptrs,
-                                        float* __restrict__ C_packed,
-                                        const int* __restrict__ expert_offsets,
-                                        const int* __restrict__ expert_counts,
-                                        int K, int N) {
-    __shared__ float A_Tile[TILE_SIZE][TILE_SIZE];
-    __shared__ float B_Tile[TILE_SIZE][TILE_SIZE];
+constexpr int MOE_TILE_M = 64;   // row (M_e) 방향 작게
+constexpr int MOE_TILE_N = 64;   // col (N) 방향 크게 유지
+constexpr int MOE_TILE_K = 64;
+
+// Register micro-tile
+constexpr int MOE_MICRO_TILE_M = 8;
+constexpr int MOE_MICRO_TILE_N = 4;
+
+// Threads per block
+constexpr int MOE_TPB_Y = (MOE_TILE_M / MOE_MICRO_TILE_M); // 4
+constexpr int MOE_TPB_X = (MOE_TILE_N / MOE_MICRO_TILE_N); // 16
+
+__global__ void moe_sgemm_BT_grouped_kernel(
+    const float* __restrict__ A_packed,
+    float** __restrict__ B_ptrs,
+    float* __restrict__ C_packed,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ expert_counts,
+    int K, int N)
+{
+    __shared__ float A_Tile[MOE_TILE_M][MOE_TILE_K];
+    __shared__ float B_Tile[MOE_TILE_K][MOE_TILE_N];
 
     int expert = blockIdx.z;
     if (expert >= NUM_EXPERTS) return;
+
     int M_e = expert_counts[expert];
     if (M_e <= 0) return;
 
-    const int block_global_row_base = blockIdx.y * TILE_SIZE;
+    const int block_global_row_base = blockIdx.y * MOE_TILE_M;
     if (block_global_row_base >= M_e) return;
 
-    const int block_global_col_base = blockIdx.x * TILE_SIZE;
+    const int block_global_col_base = blockIdx.x * MOE_TILE_N;
 
-    const int thread_tile_row_base = threadIdx.y * MICRO_TILE_M;
-    const int thread_tile_col_base = threadIdx.x * MICRO_TILE_N;
+    const int thread_tile_row_base = threadIdx.y * MOE_MICRO_TILE_M;
+    const int thread_tile_col_base = threadIdx.x * MOE_MICRO_TILE_N;
+
     const int thread_global_row_base = block_global_row_base + thread_tile_row_base;
     const int thread_global_col_base = block_global_col_base + thread_tile_col_base;
 
@@ -325,46 +341,46 @@ __global__ void sgemm_BT_grouped_kernel(const float* __restrict__ A_packed,
     float* C = C_packed + static_cast<size_t>(base) * N;
     const float* B = B_ptrs[expert];
 
-    float accum[MICRO_TILE_M][MICRO_TILE_N];
+    float accum[MOE_MICRO_TILE_M][MOE_MICRO_TILE_N];
 #pragma unroll
-    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+    for (int mi = 0; mi < MOE_MICRO_TILE_M; ++mi)
 #pragma unroll
-        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+        for (int ni = 0; ni < MOE_MICRO_TILE_N; ++ni)
             accum[mi][ni] = 0.0f;
-        }
-    }
 
-    const int K_tiled_num = (K + TILE_SIZE - 1) / TILE_SIZE;
+    const int K_tiled_num = (K + MOE_TILE_K - 1) / MOE_TILE_K;
 
     for (int K_tile_idx = 0; K_tile_idx < K_tiled_num; ++K_tile_idx) {
-        const int k_tile_base = K_tile_idx * TILE_SIZE;
+        const int k_tile_base = K_tile_idx * MOE_TILE_K;
 
-        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
-            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
+        // ---- Load A tile ----
+        for (int mtile_row_offset = 0; mtile_row_offset < MOE_MICRO_TILE_M; ++mtile_row_offset) {
+            for (int tile_vec_col = threadIdx.x * 4;
+                 tile_vec_col < MOE_TILE_K;
+                 tile_vec_col += 4 * MOE_TPB_X)
+            {
                 int global_row = thread_global_row_base + mtile_row_offset;
-                int tile_row = thread_tile_row_base + mtile_row_offset;
+                int tile_row   = thread_tile_row_base + mtile_row_offset;
                 int global_vec_col = k_tile_base + tile_vec_col;
 
                 if (global_row < M_e && global_vec_col + 3 < K) {
-                    const float4* srcA = reinterpret_cast<const float4*>(&A[global_row * K + global_vec_col]);
-                    float4* dstA = reinterpret_cast<float4*>(&A_Tile[tile_row][tile_vec_col]);
-                    *dstA = *srcA;
+                    *reinterpret_cast<float4*>(&A_Tile[tile_row][tile_vec_col]) =
+                        *reinterpret_cast<const float4*>(&A[global_row * K + global_vec_col]);
                 } else {
 #pragma unroll
                     for (int lane = 0; lane < 4; ++lane) {
-                        int global_col = global_vec_col + lane;
-                        int tile_col = tile_vec_col + lane;
-                        A_Tile[tile_row][tile_col] = (global_row < M_e && global_col < K)
-                                                         ? A[global_row * K + global_col]
-                                                         : 0.0f;
+                        int gcol = global_vec_col + lane;
+                        A_Tile[tile_row][tile_vec_col + lane] =
+                            (global_row < M_e && gcol < K) ? A[global_row * K + gcol] : 0.0f;
                     }
                 }
             }
         }
 
-        for (int mtile_row_offset = 0; mtile_row_offset < MICRO_TILE_M; ++mtile_row_offset) {
-            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < TILE_SIZE; tile_vec_col += 4 * THREADS_PER_BLOCK_X) {
-                
+        // ---- Load B tile (B^T) ----
+        for (int mtile_row_offset = 0; mtile_row_offset < MOE_MICRO_TILE_M; ++mtile_row_offset) {
+            for (int tile_vec_col = threadIdx.x * 4; tile_vec_col < MOE_TILE_K; tile_vec_col += 4 * MOE_TPB_X) {
+
                 int tile_n_idx = thread_tile_row_base + mtile_row_offset;
                 int tile_k_idx = tile_vec_col;
 
@@ -374,14 +390,15 @@ __global__ void sgemm_BT_grouped_kernel(const float* __restrict__ A_packed,
                 float4 val = {0.0f, 0.0f, 0.0f, 0.0f};
 
                 if (global_n_idx < N && global_k_idx + 3 < K) {
-                    val = *reinterpret_cast<const float4*>(&B[global_n_idx * K + global_k_idx]);
+                    val = *reinterpret_cast<const float4*>(
+                        &B[global_n_idx * K + global_k_idx]);
                 } else {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        int cur_k = global_k_idx + i;
-                        if (global_n_idx < N && cur_k < K) {
-                            reinterpret_cast<float*>(&val)[i] = B[global_n_idx * K + cur_k];
-                        }
+                        int kk = global_k_idx + i;
+                        if (global_n_idx < N && kk < K)
+                            reinterpret_cast<float*>(&val)[i] =
+                                B[global_n_idx * K + kk];
                     }
                 }
 
@@ -394,40 +411,40 @@ __global__ void sgemm_BT_grouped_kernel(const float* __restrict__ A_packed,
 
         __syncthreads();
 
+        // ---- Compute ----
 #pragma unroll
-        for (int k = 0; k < TILE_SIZE; ++k) {
-            float bFrag[MICRO_TILE_N];
+        for (int k = 0; k < MOE_TILE_K; ++k) {
+            float bFrag[MOE_MICRO_TILE_N];
 #pragma unroll
-            for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+            for (int ni = 0; ni < MOE_MICRO_TILE_N; ++ni)
                 bFrag[ni] = B_Tile[k][thread_tile_col_base + ni];
-            }
 
 #pragma unroll
-            for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+            for (int mi = 0; mi < MOE_MICRO_TILE_M; ++mi) {
                 float aVal = A_Tile[thread_tile_row_base + mi][k];
 #pragma unroll
-                for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+                for (int ni = 0; ni < MOE_MICRO_TILE_N; ++ni)
                     accum[mi][ni] += aVal * bFrag[ni];
-                }
             }
         }
 
         __syncthreads();
     }
 
+    // ---- Store ----
 #pragma unroll
-    for (int mi = 0; mi < MICRO_TILE_M; ++mi) {
+    for (int mi = 0; mi < MOE_MICRO_TILE_M; ++mi) {
         int globalRow = thread_global_row_base + mi;
         if (globalRow >= M_e) continue;
 #pragma unroll
-        for (int ni = 0; ni < MICRO_TILE_N; ++ni) {
+        for (int ni = 0; ni < MOE_MICRO_TILE_N; ++ni) {
             int globalCol = thread_global_col_base + ni;
-            if (globalCol < N) {
+            if (globalCol < N)
                 C[globalRow * N + globalCol] = accum[mi][ni];
-            }
         }
     }
 }
+
 
 __global__ void softmax_kernel(const float* x, float* y, int inner_size) {
     extern __shared__ float sh[];
@@ -633,7 +650,7 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t
     CHECK_CUDA(cudaGetLastError());
 }
 
-void grouped_matmul_transposed(const float* A_packed,
+void moe_grouped_matmul_transposed(const float* A_packed,
                                              float** B_ptrs,
                                              float* C_packed,
                                              const int* expert_offsets,
@@ -643,11 +660,11 @@ void grouped_matmul_transposed(const float* A_packed,
                                              int N,
                                              cudaStream_t stream) {
     if (topk_total <= 0 || K <= 0 || N <= 0) return;
-    dim3 blockDim(THREADS_PER_BLOCK_X, THREADS_PER_BLOCK_Y);
-    dim3 gridDim((N + TILE_SIZE - 1) / TILE_SIZE,
-                 (topk_total + TILE_SIZE - 1) / TILE_SIZE,
+    dim3 blockDim(MOE_TPB_X, MOE_TPB_Y);
+    dim3 gridDim((N + MOE_TILE_M - 1) / MOE_TILE_M,
+                 (topk_total + MOE_TILE_N - 1) / MOE_TILE_N,
                  NUM_EXPERTS);
-    sgemm_BT_grouped_kernel<<<gridDim, blockDim, 0, stream>>>(
+    moe_sgemm_BT_grouped_kernel<<<gridDim, blockDim, 0, stream>>>(
         A_packed,
         B_ptrs,
         C_packed,

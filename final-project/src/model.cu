@@ -526,9 +526,9 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     Tensor gate({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, gate_buf_, false, device_id_);
     Tensor up({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, up_buf_, false, device_id_);
 
-    tensor_ops::grouped_matmul_transposed(x_routed_buf_, w1_ptrs_, gate_buf_, expert_offsets_, expert_counts_,
+    tensor_ops::moe_grouped_matmul_transposed(x_routed_buf_, w1_ptrs_, gate_buf_, expert_offsets_, expert_counts_,
                                   topk_total, static_cast<int>(hidden_size), MOE_INTERMEDIATE_SIZE, stream);
-    tensor_ops::grouped_matmul_transposed(x_routed_buf_, w3_ptrs_, up_buf_, expert_offsets_, expert_counts_,
+    tensor_ops::moe_grouped_matmul_transposed(x_routed_buf_, w3_ptrs_, up_buf_, expert_offsets_, expert_counts_,
                                   topk_total, static_cast<int>(hidden_size), MOE_INTERMEDIATE_SIZE, stream);
 
     Tensor gate_silu({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, gate_silu_buf_, false, device_id_);
@@ -537,7 +537,7 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     Tensor hidden({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, hidden_buf_, false, device_id_);
     tensor_ops::mul(gate_silu, up, hidden, stream);
 
-    tensor_ops::grouped_matmul_transposed(hidden_buf_, w2_ptrs_, y_routed_buf_, expert_offsets_, expert_counts_,
+    tensor_ops::moe_grouped_matmul_transposed(hidden_buf_, w2_ptrs_, y_routed_buf_, expert_offsets_, expert_counts_,
                                   topk_total, MOE_INTERMEDIATE_SIZE, static_cast<int>(hidden_size), stream);
 
     int scatter_blocks = ((size_t)num_tokens * hidden_size + BLOCK - 1) / BLOCK;
