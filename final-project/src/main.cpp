@@ -229,7 +229,7 @@ int main(int argc, char* argv[]) {
         CHECK_CUDA(cudaDeviceSynchronize());
     } */
     model.forward(inputs, outputs, node_samples, seq_length);
-    MPI_Barrier(MPI_COMM_WORLD);
+    
 
     // Gather results to rank 0
     const int send_count = node_samples * VOCAB_SIZE;
@@ -242,6 +242,8 @@ int main(int argc, char* argv[]) {
                    nullptr, 0, MPI_DATATYPE_NULL,
                    0, MPI_COMM_WORLD);
     }
+    
+    MPI_Barrier(MPI_COMM_WORLD);
 
     if (mpi_rank == 0) {
         et = get_time();
