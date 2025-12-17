@@ -16,16 +16,20 @@ namespace {
 
 constexpr int BLOCK = 256;
 
-__global__ void add_bias_kernel(float* data, const float* bias, size_t rows, size_t cols) {
+__device__ inline float h2f(scalar_t h) { return __half2float(h); }
+__device__ inline scalar_t f2h(float f) { return __float2half(f); }
+
+__global__ void add_bias_kernel(scalar_t* data, const scalar_t* bias, size_t rows, size_t cols) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     size_t total = rows * cols;
     if (idx >= total) return;
     size_t col = idx % cols;
-    data[idx] += bias[col];
+    float v = h2f(data[idx]) + h2f(bias[col]);
+    data[idx] = f2h(v);
 }
 
-__global__ void embedding_lookup_kernel(const int* ids, const float* embedding,
-                                        float* out, int seq_len, int hidden_size) {
+__global__ void embedding_lookup_kernel(const int* ids, const scalar_t* embedding,
+                                        scalar_t* out, int seq_len, int hidden_size) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = seq_len * hidden_size;
     if (idx >= total) return;
@@ -37,8 +41,8 @@ __global__ void embedding_lookup_kernel(const int* ids, const float* embedding,
 
 __global__ void embedding_lookup_batched_kernel(
     const int* ids,          // [batch, seq_len]
-    const float* embedding,  // [vocab, hidden]
-    float* out,              // [batch, seq_len, hidden]
+    const scalar_t* embedding,  // [vocab, hidden]
+    scalar_t* out,              // [batch, seq_len, hidden]
     int batch,
     int seq_len,
     int hidden_size)
@@ -56,7 +60,7 @@ __global__ void embedding_lookup_batched_kernel(
     out[idx] = embedding[(size_t)id * hidden_size + d];
 }
 
-__global__ void qk_matmul_kernel(const float* q, const float* k, float* scores,
+__global__ void qk_matmul_kernel(const scalar_t* q, const scalar_t* k, scalar_t* scores,
                                  int batch_heads, int seq_len, int head_dim) {
     // Grid: (seq_len, seq_len, batch_heads)
     int col = blockIdx.x;
@@ -67,7 +71,7 @@ __global__ void qk_matmul_kernel(const float* q, const float* k, float* scores,
     size_t k_base = ((size_t)bh * seq_len + col) * head_dim;
     float sum = 0.0f;
     for (int d = tid; d < head_dim; d += blockDim.x) {
-        sum += q[q_base + d] * k[k_base + d];
+        sum += h2f(q[q_base + d]) * h2f(k[k_base + d]);
     }
     __shared__ float shmem[256];
     shmem[tid] = sum;
@@ -80,11 +84,11 @@ __global__ void qk_matmul_kernel(const float* q, const float* k, float* scores,
     }
     if (tid == 0) {
         size_t out_idx = ((size_t)bh * seq_len + row) * seq_len + col;
-        scores[out_idx] = shmem[0];
+        scores[out_idx] = f2h(shmem[0]);
     }
 }
 
-__global__ void apply_attention_mask_kernel(float* scores, const float* attn_mask,
+__global__ void apply_attention_mask_kernel(scalar_t* scores, const scalar_t* attn_mask,
                                             int batch, int heads, int seq_len,
                                             bool has_mask) {
     int col = blockIdx.x;
@@ -93,19 +97,19 @@ __global__ void apply_attention_mask_kernel(float* scores, const float* attn_mas
     int b = bh / heads;
     if (b >= batch) return;
     size_t idx = ((size_t)bh * seq_len + row) * seq_len + col;
-    float v = scores[idx];
+    float v = h2f(scores[idx]);
     if (col > row) {
         v = -INFINITY;
     }
     if (has_mask && attn_mask) {
-        float m = attn_mask[b * seq_len + col];
+        float m = h2f(attn_mask[b * seq_len + col]);
         if (m <= 0.0f) v = -INFINITY;
     }
-    scores[idx] = v;
+    scores[idx] = f2h(v);
 }
 
-__global__ void attn_value_matmul_kernel(const float* attn, const float* v,
-                                         float* out, int batch_heads,
+__global__ void attn_value_matmul_kernel(const scalar_t* attn, const scalar_t* v,
+                                         scalar_t* out, int batch_heads,
                                          int seq_len, int head_dim) {
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= head_dim) return;
@@ -116,18 +120,18 @@ __global__ void attn_value_matmul_kernel(const float* attn, const float* v,
     for (int col = 0; col < seq_len; ++col) {
         size_t attn_idx = ((size_t)bh * seq_len + row) * seq_len + col;
         size_t v_idx = ((size_t)bh * seq_len + col) * head_dim + d;
-        sum += attn[attn_idx] * v[v_idx];
+        sum += h2f(attn[attn_idx]) * h2f(v[v_idx]);
     }
-    out[out_idx] = sum;
+    out[out_idx] = f2h(sum);
 }
 
-__global__ void build_attention_mask_kernel(const int* ids, float* mask,
+__global__ void build_attention_mask_kernel(const int* ids, scalar_t* mask,
                                             int batch, int seq_len) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = batch * seq_len;
     if (idx >= total) return;
     int tok = ids[idx];
-    mask[idx] = (tok == 0) ? 0.0f : 1.0f;
+    mask[idx] = f2h((tok == 0) ? 0.0f : 1.0f);
 }
 
 // MoE helper kernels (duplicated to keep this TU self-contained)
@@ -135,10 +139,10 @@ __device__ inline float sigmoidf_device(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
-__global__ void route_topk_kernel(const float* router_logits,
-                                  const float* expert_bias,
+__global__ void route_topk_kernel(const scalar_t* router_logits,
+                                  const scalar_t* expert_bias,
                                   int* topk_idx,
-                                  float* topk_weight,
+                                  scalar_t* topk_weight,
                                   int num_tokens,
                                   int num_experts,
                                   int num_experts_per_tok,
@@ -150,10 +154,11 @@ __global__ void route_topk_kernel(const float* router_logits,
     float weights[64];
     float scores[64];
     for (int e = 0; e < num_experts; ++e) {
-        float logit = router_logits[t * num_experts + e];
+        float logit = h2f(router_logits[t * num_experts + e]);
         float w = sigmoidf_device(logit);
         weights[e] = w;
-        scores[e] = use_bias ? (w + (expert_bias ? expert_bias[e] : 0.0f)) : w;
+        float bias = (use_bias && expert_bias) ? h2f(expert_bias[e]) : 0.0f;
+        scores[e] = use_bias ? (w + bias) : w;
     }
     float selected[8];
     for (int k = 0; k < num_experts_per_tok; ++k) {
@@ -177,7 +182,7 @@ __global__ void route_topk_kernel(const float* router_logits,
         }
     }
     for (int k = 0; k < num_experts_per_tok; ++k) {
-        topk_weight[t * num_experts_per_tok + k] = selected[k] * scaling;
+        topk_weight[t * num_experts_per_tok + k] = f2h(selected[k] * scaling);
     }
 }
 
@@ -228,9 +233,9 @@ __global__ void bucket_fill_kernel(const int* topk_idx,
     pos_of_tok_k[tok_k] = p;
 }
 
-__global__ void gather_x_routed_kernel(const float* x_flat,
+__global__ void gather_x_routed_kernel(const scalar_t* x_flat,
                                        const int* sorted_tok_k,
-                                       float* x_routed,
+                                       scalar_t* x_routed,
                                        int topk_total,
                                        int hidden_size,
                                        int num_experts_per_tok,
@@ -247,10 +252,10 @@ __global__ void gather_x_routed_kernel(const float* x_flat,
 }
 
 __global__ void scatter_reduce_kernel(
-    const float* y_routed,
+    const scalar_t* y_routed,
     const int* pos_of_tok_k,
-    const float* topk_weight,
-    float* y_flat,
+    const scalar_t* topk_weight,
+    scalar_t* y_flat,
     int num_tokens,
     int hidden_size,
     int num_experts_per_tok)
@@ -269,16 +274,16 @@ __global__ void scatter_reduce_kernel(
     for (int k = 0; k < num_experts_per_tok; ++k) {
         int tok_k = base + k;
         int p = pos_of_tok_k[tok_k];
-        acc += topk_weight[tok_k] * y_routed[p * hidden_size + h];
+        acc += h2f(topk_weight[tok_k]) * h2f(y_routed[p * hidden_size + h]);
     }
 
-    y_flat[token * hidden_size + h] = acc;
+    y_flat[token * hidden_size + h] = f2h(acc);
 }
 
-__global__ void split_and_transpose_kernel(const float* __restrict__ in,
-                                           float* __restrict__ b_out,
-                                           float* __restrict__ c_out,
-                                           float* __restrict__ gate_out,
+__global__ void split_and_transpose_kernel(const scalar_t* __restrict__ in,
+                                           scalar_t* __restrict__ b_out,
+                                           scalar_t* __restrict__ c_out,
+                                           scalar_t* __restrict__ gate_out,
                                            int batch, int seq_len, int hidden_size) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     size_t total_elements = (size_t)batch * hidden_size * seq_len;
@@ -294,6 +299,13 @@ __global__ void split_and_transpose_kernel(const float* __restrict__ in,
     b_out[idx]    = in[in_offset_base + h];
     c_out[idx]    = in[in_offset_base + h + hidden_size];
     gate_out[idx] = in[in_offset_base + h + 2 * hidden_size];
+}
+
+__global__ void fp16_to_fp32_kernel(const scalar_t* src, float* dst, size_t n) {
+    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        dst[idx] = h2f(src[idx]);
+    }
 }
 
 } // namespace
@@ -314,8 +326,8 @@ MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::stri
     w3_ = Tensor::load_from_file(w3_file, device_id_);
 
     if (allocate_buffers_) {
-        size_t gate_bytes = static_cast<size_t>(MAX_TOKENS) * INTERMEDIATE_SIZE * sizeof(float);
-        size_t y_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(float);
+        size_t gate_bytes = static_cast<size_t>(MAX_TOKENS) * INTERMEDIATE_SIZE * sizeof(scalar_t);
+        size_t y_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(scalar_t);
         CHECK_CUDA(cudaSetDevice(device_id_));
         CHECK_CUDA(cudaMalloc(&gate_buf_, gate_bytes));
         CHECK_CUDA(cudaMalloc(&gate_silu_buf_, gate_bytes));
@@ -374,7 +386,7 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     size_t total_elems = batch * seq_len * hidden_size;
     if (y.data() != y_flat.data()) {
         CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(),
-                                   total_elems * sizeof(float),
+                                   total_elems * sizeof(scalar_t),
                                    cudaMemcpyDeviceToDevice, stream));
     }
     y.reshape({batch, seq_len, hidden_size});
@@ -398,23 +410,23 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx, int device_id) : device_id_(device
         experts_.emplace_back(ss_w1.str(), ss_w2.str(), ss_w3.str(), device_id_, false);
     }
 
-    std::vector<float*> h_w1(NUM_EXPERTS);
-    std::vector<float*> h_w2(NUM_EXPERTS);
-    std::vector<float*> h_w3(NUM_EXPERTS);
+    std::vector<scalar_t*> h_w1(NUM_EXPERTS);
+    std::vector<scalar_t*> h_w2(NUM_EXPERTS);
+    std::vector<scalar_t*> h_w3(NUM_EXPERTS);
     for (size_t i = 0; i < NUM_EXPERTS; ++i) {
-        h_w1[i] = const_cast<float*>(experts_[i].w1().data());
-        h_w2[i] = const_cast<float*>(experts_[i].w2().data());
-        h_w3[i] = const_cast<float*>(experts_[i].w3().data());
+        h_w1[i] = const_cast<scalar_t*>(experts_[i].w1().data());
+        h_w2[i] = const_cast<scalar_t*>(experts_[i].w2().data());
+        h_w3[i] = const_cast<scalar_t*>(experts_[i].w3().data());
     }
     CHECK_CUDA(cudaSetDevice(device_id_));
-    CHECK_CUDA(cudaMalloc(&w1_ptrs_, NUM_EXPERTS * sizeof(float*)));
-    CHECK_CUDA(cudaMalloc(&w2_ptrs_, NUM_EXPERTS * sizeof(float*)));
-    CHECK_CUDA(cudaMalloc(&w3_ptrs_, NUM_EXPERTS * sizeof(float*)));
-    CHECK_CUDA(cudaMemcpyAsync(w1_ptrs_, h_w1.data(), NUM_EXPERTS * sizeof(float*),
+    CHECK_CUDA(cudaMalloc(&w1_ptrs_, NUM_EXPERTS * sizeof(scalar_t*)));
+    CHECK_CUDA(cudaMalloc(&w2_ptrs_, NUM_EXPERTS * sizeof(scalar_t*)));
+    CHECK_CUDA(cudaMalloc(&w3_ptrs_, NUM_EXPERTS * sizeof(scalar_t*)));
+    CHECK_CUDA(cudaMemcpyAsync(w1_ptrs_, h_w1.data(), NUM_EXPERTS * sizeof(scalar_t*),
                                cudaMemcpyHostToDevice, 0));
-    CHECK_CUDA(cudaMemcpyAsync(w2_ptrs_, h_w2.data(), NUM_EXPERTS * sizeof(float*),
+    CHECK_CUDA(cudaMemcpyAsync(w2_ptrs_, h_w2.data(), NUM_EXPERTS * sizeof(scalar_t*),
                                cudaMemcpyHostToDevice, 0));
-    CHECK_CUDA(cudaMemcpyAsync(w3_ptrs_, h_w3.data(), NUM_EXPERTS * sizeof(float*),
+    CHECK_CUDA(cudaMemcpyAsync(w3_ptrs_, h_w3.data(), NUM_EXPERTS * sizeof(scalar_t*),
                                cudaMemcpyHostToDevice, 0));
     CHECK_CUDA(cudaStreamSynchronize(0));
     
@@ -427,16 +439,16 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx, int device_id) : device_id_(device
 
     size_t tokens = MAX_TOKENS;
     size_t topk_cap = tokens * NUM_EXPERTS_PER_TOK;
-    size_t router_bytes = tokens * NUM_EXPERTS * sizeof(float);
+    size_t router_bytes = tokens * NUM_EXPERTS * sizeof(scalar_t);
     size_t topk_idx_bytes = topk_cap * sizeof(int);
-    size_t topk_weight_bytes = topk_cap * sizeof(float);
-    size_t gate_bytes = topk_cap * MOE_INTERMEDIATE_SIZE * sizeof(float);
-    size_t y_bytes = tokens * HIDDEN_SIZE * sizeof(float);
+    size_t topk_weight_bytes = topk_cap * sizeof(scalar_t);
+    size_t gate_bytes = topk_cap * MOE_INTERMEDIATE_SIZE * sizeof(scalar_t);
+    size_t y_bytes = tokens * HIDDEN_SIZE * sizeof(scalar_t);
     size_t counts_bytes = NUM_EXPERTS * sizeof(int);
     size_t offsets_bytes = (NUM_EXPERTS + 1) * sizeof(int);
-    size_t x_routed_bytes = topk_cap * HIDDEN_SIZE * sizeof(float);
-    size_t moe_bytes = topk_cap * MOE_INTERMEDIATE_SIZE * sizeof(float);
-    size_t y_routed_bytes = topk_cap * HIDDEN_SIZE * sizeof(float);
+    size_t x_routed_bytes = topk_cap * HIDDEN_SIZE * sizeof(scalar_t);
+    size_t moe_bytes = topk_cap * MOE_INTERMEDIATE_SIZE * sizeof(scalar_t);
+    size_t y_routed_bytes = topk_cap * HIDDEN_SIZE * sizeof(scalar_t);
     CHECK_CUDA(cudaSetDevice(device_id_));
     CHECK_CUDA(cudaMalloc(&router_logits_buf_, router_bytes));
     CHECK_CUDA(cudaMalloc(&topk_idx_buf_, topk_idx_bytes));
@@ -511,7 +523,7 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     Tensor y_flat({batch * seq_len, hidden_size}, y_flat_buf_, false, device_id_);
 
     CHECK_CUDA(cudaMemsetAsync(y_flat_buf_, 0,
-                                   static_cast<size_t>(num_tokens) * hidden_size * sizeof(float),
+                                   static_cast<size_t>(num_tokens) * hidden_size * sizeof(scalar_t),
                                    stream));
     CHECK_CUDA(cudaMemsetAsync(expert_counts_, 0, NUM_EXPERTS * sizeof(int), stream));
     CHECK_CUDA(cudaMemsetAsync(expert_cursors_, 0, NUM_EXPERTS * sizeof(int), stream));
@@ -575,13 +587,13 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
 
     if (y.data() != y_flat.data()) {
         CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(),
-                                   batch * seq_len * hidden_size * sizeof(float),
+                                   batch * seq_len * hidden_size * sizeof(scalar_t),
                                    cudaMemcpyDeviceToDevice, stream));
     }
     y.reshape({batch, seq_len, hidden_size});
     if (router_logits.data() != nullptr && router_logits.data() != router_logits_view.data()) {
         CHECK_CUDA(cudaMemcpyAsync(router_logits.data(), router_logits_view.data(),
-                                   batch * seq_len * NUM_EXPERTS * sizeof(float),
+                                   batch * seq_len * NUM_EXPERTS * sizeof(scalar_t),
                                    cudaMemcpyDeviceToDevice, stream));
     }
 }
@@ -612,19 +624,19 @@ Attention::Attention(int layer_idx, int device_id) : layer_idx_(layer_idx), devi
     CHECK_CUDA(cudaMemcpyAsync(
         qkv_proj_.data(),
         q_proj.data(),
-        q_dim * hidden * sizeof(float),
+        q_dim * hidden * sizeof(scalar_t),
         cudaMemcpyDeviceToDevice, 0));
 
     CHECK_CUDA(cudaMemcpyAsync(
         qkv_proj_.data() + q_dim * hidden,
         k_proj.data(),
-        kv_dim * hidden * sizeof(float),
+        kv_dim * hidden * sizeof(scalar_t),
         cudaMemcpyDeviceToDevice, 0));
 
     CHECK_CUDA(cudaMemcpyAsync(
         qkv_proj_.data() + (q_dim + kv_dim) * hidden,
         v_proj.data(),
-        kv_dim * hidden * sizeof(float),
+        kv_dim * hidden * sizeof(scalar_t),
         cudaMemcpyDeviceToDevice, 0));
 
     CHECK_CUDA(cudaStreamSynchronize(0));
@@ -640,22 +652,22 @@ Attention::Attention(int layer_idx, int device_id) : layer_idx_(layer_idx), devi
     size_t scores_elems = MAX_BATCH_SIZE * NUM_ATTENTION_HEADS * MAX_SEQ_LEN * MAX_SEQ_LEN;
     size_t output_elems = tokens * HIDDEN_SIZE;
     CHECK_CUDA(cudaSetDevice(device_id_));
-    CHECK_CUDA(cudaMalloc(&qkv_proj_out_buf_, (q_full + kv_full*2) * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&q_proj_out_buf_, q_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&k_proj_out_buf_, kv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&v_proj_out_buf_, kv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&q_normed_buf_, q_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&k_normed_buf_, kv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&q_buf_, q_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&k_buf_, kv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&v_buf_, kv_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&k_repeated_buf_, q_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&v_repeated_buf_, q_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&scores_buf_, scores_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&attn_weights_buf_, scores_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&attn_output_buf_, q_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&attn_transposed_buf_, q_full * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&output_flat_buf_, output_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&qkv_proj_out_buf_, (q_full + kv_full*2) * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&q_proj_out_buf_, q_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&k_proj_out_buf_, kv_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&v_proj_out_buf_, kv_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&q_normed_buf_, q_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&k_normed_buf_, kv_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&q_buf_, q_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&k_buf_, kv_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&v_buf_, kv_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&k_repeated_buf_, q_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&v_repeated_buf_, q_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&scores_buf_, scores_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&attn_weights_buf_, scores_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&attn_output_buf_, q_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&attn_transposed_buf_, q_full * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&output_flat_buf_, output_elems * sizeof(scalar_t)));
 }
 
 Attention::~Attention() {
@@ -679,8 +691,8 @@ Attention::~Attention() {
 }
 
 __global__ void split_qkv_kernel(
-    const float* qkv,
-    float* q, float* k, float* v,
+    const scalar_t* qkv,
+    scalar_t* q, scalar_t* k, scalar_t* v,
     int rows, int q_dim, int kv_dim)
 {
     int row = blockIdx.y;
@@ -829,7 +841,7 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     tensor_ops::matmul_transposed(attn_flat, o_proj_, output_flat, stream);
     if (output.data() != output_flat.data()) {
         CHECK_CUDA(cudaMemcpyAsync(output.data(), output_flat.data(),
-                                   batch * seq_len * hidden_size * sizeof(float),
+                                   batch * seq_len * hidden_size * sizeof(scalar_t),
                                    cudaMemcpyDeviceToDevice, stream));
     }
     output.reshape({batch, seq_len, hidden_size});
@@ -868,15 +880,15 @@ ShortConv::ShortConv(int layer_idx, int device_id) : layer_idx_(layer_idx), devi
     size_t proj_out_elems = tokens * (3 * HIDDEN_SIZE);
     size_t channel_elems = tokens * HIDDEN_SIZE;
     CHECK_CUDA(cudaSetDevice(device_id_));
-    CHECK_CUDA(cudaMalloc(&in_proj_out_buf_, proj_out_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&B_buf_, channel_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&C_buf_, channel_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&x_gate_buf_, channel_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&Bx_buf_, channel_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&conv_out_buf_, channel_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&y_pre_buf_, channel_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&y_pre_transposed_buf_, channel_elems * sizeof(float)));
-    CHECK_CUDA(cudaMalloc(&y_flat_buf_, tokens * HIDDEN_SIZE * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&in_proj_out_buf_, proj_out_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&B_buf_, channel_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&C_buf_, channel_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&x_gate_buf_, channel_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&Bx_buf_, channel_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&conv_out_buf_, channel_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&y_pre_buf_, channel_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&y_pre_transposed_buf_, channel_elems * sizeof(scalar_t)));
+    CHECK_CUDA(cudaMalloc(&y_flat_buf_, tokens * HIDDEN_SIZE * sizeof(scalar_t)));
 }
 
 ShortConv::~ShortConv() {
@@ -967,7 +979,7 @@ void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     // Reshape back to (batch, seq_len, hidden_size)
     if (y.data() != y_flat.data()) {
         CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(),
-                                   batch * seq_len * hidden_size * sizeof(float),
+                                   batch * seq_len * hidden_size * sizeof(scalar_t),
                                    cudaMemcpyDeviceToDevice, stream));
     }
     y.reshape({batch, seq_len, hidden_size});
@@ -1004,8 +1016,8 @@ DecoderLayer::DecoderLayer(int layer_idx, bool is_attention_layer, int device_id
         dense_mlp_ = std::make_unique<MLP>(ss_w1.str(), ss_w2.str(), ss_w3.str(), device_id_);
     }
 
-    size_t hidden_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(float);
-    size_t router_bytes = static_cast<size_t>(MAX_TOKENS) * NUM_EXPERTS * sizeof(float);
+    size_t hidden_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(scalar_t);
+    size_t router_bytes = static_cast<size_t>(MAX_TOKENS) * NUM_EXPERTS * sizeof(scalar_t);
     CHECK_CUDA(cudaSetDevice(device_id_));
     CHECK_CUDA(cudaMalloc(&normed_input_buf_, hidden_bytes));
     CHECK_CUDA(cudaMalloc(&attn_output_buf_, hidden_bytes));
@@ -1126,10 +1138,11 @@ void LFM2Model::initialize_streams() {
 }
 
 void LFM2Model::allocate_persistent_buffers() {
-    size_t cos_bytes = static_cast<size_t>(MAX_SEQ_LEN) * HEAD_DIM * sizeof(float);
-    size_t hidden_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(float);
-    size_t mask_bytes = static_cast<size_t>(MAX_BATCH_SIZE) * MAX_SEQ_LEN * sizeof(float);
-    size_t logits_bytes = static_cast<size_t>(kMicrobatchSize) * VOCAB_SIZE * sizeof(float);
+    size_t cos_bytes = static_cast<size_t>(MAX_SEQ_LEN) * HEAD_DIM * sizeof(scalar_t);
+    size_t hidden_bytes = static_cast<size_t>(MAX_TOKENS) * HIDDEN_SIZE * sizeof(scalar_t);
+    size_t mask_bytes = static_cast<size_t>(MAX_BATCH_SIZE) * MAX_SEQ_LEN * sizeof(scalar_t);
+    size_t logits_bytes = static_cast<size_t>(kMicrobatchSize) * VOCAB_SIZE * sizeof(scalar_t);
+    size_t logits_bytes_fp32 = static_cast<size_t>(kMicrobatchSize) * VOCAB_SIZE * sizeof(float);
     size_t ids_bytes = static_cast<size_t>(kMicrobatchSize) * MAX_SEQ_LEN * sizeof(int);
 
     for (int s = 0; s < kNumStages; ++s) {
@@ -1148,6 +1161,7 @@ void LFM2Model::allocate_persistent_buffers() {
         }
         CHECK_CUDA(cudaSetDevice(stage_devices_[kNumStages - 1]));
         CHECK_CUDA(cudaMalloc(&logits_bufs_[mb], logits_bytes));
+        CHECK_CUDA(cudaMalloc(&logits_fp32_bufs_[mb], logits_bytes_fp32));
     }
 
     CHECK_CUDA(cudaSetDevice(stage_devices_[0]));
@@ -1179,6 +1193,10 @@ void LFM2Model::free_persistent_buffers() {
         if (logits_bufs_[mb]) {
             CHECK_CUDA(cudaFree(logits_bufs_[mb]));
             logits_bufs_[mb] = nullptr;
+        }
+        if (logits_fp32_bufs_[mb]) {
+            CHECK_CUDA(cudaFree(logits_fp32_bufs_[mb]));
+            logits_fp32_bufs_[mb] = nullptr;
         }
     }
 
@@ -1380,10 +1398,10 @@ void LFM2Model::forward(const int* input_ids_host,
                     Tensor last_hidden({static_cast<size_t>(batch), HIDDEN_SIZE},
                                        stage_hidden_bufs_[mb][stage][work_idx], false, device_id);
                     for (int b = 0; b < batch; ++b) {
-                        const float* src = normed_output.data() +
+                        const scalar_t* src = normed_output.data() +
                                            ((static_cast<size_t>(b) * seq_len + (seq_len - 1)) * HIDDEN_SIZE);
-                        float* dst = last_hidden.data() + static_cast<size_t>(b) * HIDDEN_SIZE;
-                        CHECK_CUDA(cudaMemcpyAsync(dst, src, HIDDEN_SIZE * sizeof(float),
+                        scalar_t* dst = last_hidden.data() + static_cast<size_t>(b) * HIDDEN_SIZE;
+                        CHECK_CUDA(cudaMemcpyAsync(dst, src, HIDDEN_SIZE * sizeof(scalar_t),
                                                    cudaMemcpyDeviceToDevice, stream));
                     }
 
@@ -1392,8 +1410,14 @@ void LFM2Model::forward(const int* input_ids_host,
                     tensor_ops::matmul_transposed(last_hidden, lm_head_, logits_dev, stream);
 
                     size_t host_offset = static_cast<size_t>(mb * microbatch_size) * VOCAB_SIZE;
-                    CHECK_CUDA(cudaMemcpyAsync(output_host + host_offset, logits_dev.data(),
-                                               static_cast<size_t>(batch) * VOCAB_SIZE * sizeof(float),
+                    size_t logits_count = static_cast<size_t>(batch) * VOCAB_SIZE;
+                    int logits_blocks = static_cast<int>((logits_count + BLOCK - 1) / BLOCK);
+                    fp16_to_fp32_kernel<<<logits_blocks, BLOCK, 0, stream>>>(logits_dev.data(),
+                                                                             logits_fp32_bufs_[mb],
+                                                                             logits_count);
+                    CHECK_CUDA(cudaGetLastError());
+                    CHECK_CUDA(cudaMemcpyAsync(output_host + host_offset, logits_fp32_bufs_[mb],
+                                               logits_count * sizeof(float),
                                                cudaMemcpyDeviceToHost, stream));
                 }
 

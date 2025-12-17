@@ -5,6 +5,7 @@
 #include <string>
 #include <memory>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 /* Macro for checking CUDA errors */
 #define CHECK_CUDA(call)                                                 \
@@ -21,12 +22,14 @@
 // Forward declaration
 class ModelLoader;
 
+using scalar_t = __half;
+
 class Tensor {
 public:
     // Constructors
     Tensor();
     Tensor(const std::vector<size_t>& shape, int device_id = 0);
-    Tensor(const std::vector<size_t>& shape, float* data, bool copy = true, int device_id = 0);
+    Tensor(const std::vector<size_t>& shape, scalar_t* data, bool copy = true, int device_id = 0);
     ~Tensor();
     
     // Copy constructor and assignment
@@ -45,21 +48,21 @@ public:
     int device_id() const { return device_id_; }
     
     // Data access
-    float* data() { return data_; }
-    const float* data() const { return data_; }
-    float& operator[](size_t idx) { return data_[idx]; }
-    const float& operator[](size_t idx) const { return data_[idx]; }
+    scalar_t* data() { return data_; }
+    const scalar_t* data() const { return data_; }
+    scalar_t& operator[](size_t idx) { return data_[idx]; }
+    const scalar_t& operator[](size_t idx) const { return data_[idx]; }
     
     // Element access
-    float& at(size_t i);
-    float& at(size_t i, size_t j);
-    float& at(size_t i, size_t j, size_t k);
-    float& at(size_t i, size_t j, size_t k, size_t l);
+    scalar_t& at(size_t i);
+    scalar_t& at(size_t i, size_t j);
+    scalar_t& at(size_t i, size_t j, size_t k);
+    scalar_t& at(size_t i, size_t j, size_t k, size_t l);
     
-    const float& at(size_t i) const;
-    const float& at(size_t i, size_t j) const;
-    const float& at(size_t i, size_t j, size_t k) const;
-    const float& at(size_t i, size_t j, size_t k, size_t l) const;
+    const scalar_t& at(size_t i) const;
+    const scalar_t& at(size_t i, size_t j) const;
+    const scalar_t& at(size_t i, size_t j, size_t k) const;
+    const scalar_t& at(size_t i, size_t j, size_t k, size_t l) const;
     
     // Reshape
     void reshape(const std::vector<size_t>& new_shape);
@@ -85,7 +88,7 @@ public:
 private:
     std::vector<size_t> shape_;
     size_t size_;
-    float* data_;
+    scalar_t* data_;
     bool owns_data_;
     int device_id_;
     
@@ -96,13 +99,14 @@ private:
 };
 
 void tensor_copy_peer(Tensor& dst, const Tensor& src, cudaStream_t stream = 0);
+void copy_fp32_to_device_half(const float* host_src, size_t n, scalar_t* dst_dev, int device_id);
 
 // Tensor operations
 namespace tensor_ops {
     // Matrix operations
-    void moe_grouped_matmul_transposed(const float* A_packed,
-                                             float** B_ptrs,
-                                             float* C_packed,
+    void moe_grouped_matmul_transposed(const scalar_t* A_packed,
+                                             scalar_t** B_ptrs,
+                                             scalar_t* C_packed,
                                              const int* expert_offsets,
                                              const int* expert_counts,
                                              int topk_total,
