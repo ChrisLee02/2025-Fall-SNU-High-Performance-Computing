@@ -228,14 +228,10 @@ __global__ void transpose4d_12_kernel(const float* src, float* dst,
 static_assert(TILE_K % 4 == 0, "TILE_K alignment error");
 static_assert((TILE_M * TILE_K) % (NUM_THREADS * 4) == 0, "A-Tile alignment error");
 static_assert((TILE_N * TILE_K) % (NUM_THREADS * 4) == 0, "B-Tile alignment error");
-// [최적화 2] Shared Memory Bank Conflict 방지를 위한 Padding
+
 #define SMEM_PAD_M 4
 #define SMEM_PAD_N 4
 
-// TILE_K 증가로 인해 로드 횟수가 늘어남에 따라 정렬 조건 재확인 필요하지만, 
-// 32는 4의 배수이므로 float4 벡터 로드에 문제없음.
-
-// [최적화 3] 템플릿을 이용한 컴파일 타임 분기 제거 (IS_B_TRANSPOSED)
 template<bool IS_B_TRANSPOSED>
 __global__ void __launch_bounds__(NUM_THREADS)
 sgemm_adaptive_unified_opt(const float* __restrict__ A, 
@@ -243,16 +239,12 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
                            float* __restrict__ C, 
                            int M, int N, int K) {
     
-    // TILE_K=32, NUM_THREADS=256일 때:
-    // A Load: (64*32)/(256*4) = 2회 (float4 기준)
-    // B Load: (128*32)/(256*4) = 4회 (float4 기준)
     constexpr int LOADS_PER_THREAD_A = (TILE_M * TILE_K) / (NUM_THREADS * 4);
     constexpr int LOADS_PER_THREAD_B = (TILE_N * TILE_K) / (NUM_THREADS * 4);
     constexpr int A_VEC_K = TILE_K / 4; 
     constexpr int B_VEC_K = TILE_K / 4; 
     constexpr int B_VEC_N = TILE_N / 4;
 
-    // Padding이 적용된 Shared Memory 선언
     __shared__ float As[2][TILE_K][TILE_M + SMEM_PAD_M];
     __shared__ float Bs[2][TILE_K][TILE_N + SMEM_PAD_N];
 
@@ -266,10 +258,8 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
     float4 load_reg_B[LOADS_PER_THREAD_B];
 
     const float* A_ptr_base = A + (by * TILE_M) * K;
-    // 템플릿 인자를 사용하여 컴파일 타임에 포인터 계산 확정
     const float* B_ptr_base = IS_B_TRANSPOSED ? (B + (bx * TILE_N) * K) : (B + bx * TILE_N);
 
-    // 1. Prologue Load
     {
         #pragma unroll
         for (int i = 0; i < LOADS_PER_THREAD_A; ++i) {
@@ -277,7 +267,6 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
             int row = vec_id / A_VEC_K;
             int col = (vec_id % A_VEC_K) * 4;
             int global_row = by * TILE_M + row;
-            // k_col starts at 0
             
             if (global_row < M && col + 3 < K) {
                 load_reg_A[i] = *reinterpret_cast<const float4*>(A_ptr_base + row * K + col);
@@ -304,8 +293,8 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
                          ((float*)&load_reg_B[i])[x] = (B_ptr_base + row * K + col)[x];
                 }
             } else {
-                int row = vec_id / B_VEC_N; // row in K
-                int col = (vec_id % B_VEC_N) * 4; // col in N
+                int row = vec_id / B_VEC_N; 
+                int col = (vec_id % B_VEC_N) * 4; 
                 int global_col = bx * TILE_N + col;
                 const float* ptr = B + row * N + global_col; 
 
@@ -323,16 +312,13 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
     int num_tiles = (K + TILE_K - 1) / TILE_K;
     int write_idx = 0;
 
-    // 2. Main Loop
     for (int k = 0; k < num_tiles; ++k) {
-        // Shared Memory Store (with Padding indices)
         #pragma unroll
         for (int i = 0; i < LOADS_PER_THREAD_A; ++i) {
             int vec_id = tid + i * NUM_THREADS;
             int row = vec_id / A_VEC_K;
             int col = (vec_id % A_VEC_K) * 4;
             
-            // Transposed storage in SMEM for A: [K][M] layout
             As[write_idx][col + 0][row] = load_reg_A[i].x;
             As[write_idx][col + 1][row] = load_reg_A[i].y;
             As[write_idx][col + 2][row] = load_reg_A[i].z;
@@ -345,7 +331,7 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
             if (IS_B_TRANSPOSED) {
                 int row = vec_id / B_VEC_K; 
                 int col = (vec_id % B_VEC_K) * 4;
-                // Transposed storage in SMEM for B: [K][N] layout
+
                 Bs[write_idx][col + 0][row] = load_reg_B[i].x;
                 Bs[write_idx][col + 1][row] = load_reg_B[i].y;
                 Bs[write_idx][col + 2][row] = load_reg_B[i].z;
@@ -353,9 +339,7 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
             } else {
                 int row = vec_id / B_VEC_N;
                 int col = (vec_id % B_VEC_N) * 4;
-                // Direct storage in SMEM for B: [K][N] layout
-                // Since loaded as float4 from global (N-major), 
-                // load_reg_B holds [row, col...col+3].
+
                 Bs[write_idx][row][col + 0] = load_reg_B[i].x;
                 Bs[write_idx][row][col + 1] = load_reg_B[i].y;
                 Bs[write_idx][row][col + 2] = load_reg_B[i].z;
@@ -367,7 +351,6 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
         int read_idx = write_idx; 
         write_idx ^= 1; 
 
-        // Load Next Tile
         if (k < num_tiles - 1) {
             #pragma unroll
             for (int i = 0; i < LOADS_PER_THREAD_A; ++i) {
@@ -420,13 +403,11 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
             }
         }
 
-        // Compute from Shared Memory
         #pragma unroll
         for (int ki = 0; ki < TILE_K; ++ki) {
             float a_frag[THREAD_M];
             float b_frag[THREAD_N];
             
-            // Load with Padding offset
             #pragma unroll
             for (int i = 0; i < THREAD_M; ++i) 
                 a_frag[i] = As[read_idx][ki][ty * THREAD_M + i];
@@ -444,7 +425,6 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
         __syncthreads();
     }
 
-    // 3. Store Results
     int global_c_row = by * TILE_M + ty * THREAD_M;
     int global_c_col = bx * TILE_N + tx * THREAD_N;
 
@@ -465,7 +445,6 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
                 
                 *reinterpret_cast<float4*>(&C_row_ptr[current_col]) = result_vec;
                 
-                // THREAD_N is 4, so no need for second vector store check
             } else {
                 for (int j = 0; j < THREAD_N; ++j) {
                      if (current_col + j < N) {
@@ -477,7 +456,6 @@ sgemm_adaptive_unified_opt(const float* __restrict__ A,
     }
 }
 
-// MoE용 Grouped GEMM 커널 (최적화 적용: TILE_K=32, Padding)
 __global__ void __launch_bounds__(NUM_THREADS)
 sgemm_grouped_adaptive_opt(const float* __restrict__ A_packed,
                            float** __restrict__ B_ptrs,
@@ -518,7 +496,6 @@ sgemm_grouped_adaptive_opt(const float* __restrict__ A_packed,
             int row = vec_id / A_VEC_K;
             int col = (vec_id % A_VEC_K) * 4;
             int global_row = by * TILE_M + row;
-            // col is k start
 
             if (global_row < M_e && col + 3 < K) {
                 load_reg_A[i] = *reinterpret_cast<const float4*>(A_ptr_base + row * K + col);
@@ -535,7 +512,6 @@ sgemm_grouped_adaptive_opt(const float* __restrict__ A_packed,
             int row = vec_id / B_VEC_K;
             int col = (vec_id % B_VEC_K) * 4;
             int global_row = bx * TILE_N + row;
-            // col is k start
 
             if (global_row < N && col + 3 < K) {
                 load_reg_B[i] = *reinterpret_cast<const float4*>(B_ptr_base + row * K + col);
@@ -684,7 +660,6 @@ void matmul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
     dim3 gridDim((n + TILE_N - 1) / TILE_N, (m + TILE_M - 1) / TILE_M);
     
     CHECK_CUDA(cudaSetDevice(a.device_id()));
-    // [최적화 3] 템플릿 인자 <false>로 B 전치 없음 명시
     sgemm_adaptive_unified_opt<false><<<gridDim, blockDim, 0, stream>>>(
         a.data(), b.data(), c.data(), (int)m, (int)n, (int)k);
     CHECK_CUDA(cudaGetLastError());
@@ -699,7 +674,6 @@ void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t
     dim3 gridDim((n + TILE_N - 1) / TILE_N, (m + TILE_M - 1) / TILE_M);
 
     CHECK_CUDA(cudaSetDevice(a.device_id()));
-    // [최적화 3] 템플릿 인자 <true>로 B 전치됨 명시
     sgemm_adaptive_unified_opt<true><<<gridDim, blockDim, 0, stream>>>(
         a.data(), b.data(), c.data(), (int)m, (int)n, (int)k);
     CHECK_CUDA(cudaGetLastError());
@@ -721,7 +695,6 @@ void moe_grouped_matmul_transposed(const float* A_packed,
                  (topk_total + TILE_M - 1) / TILE_M,
                  NUM_EXPERTS);
     
-    // [최적화] 최적화된 MoE 커널 호출 (Padding + TILE_K 32 적용됨)
     sgemm_grouped_adaptive_opt<<<gridDim, blockDim, 0, stream>>>(
         A_packed, B_ptrs, C_packed, expert_offsets, expert_counts, K, N);
     
