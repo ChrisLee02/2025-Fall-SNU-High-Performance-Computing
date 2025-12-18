@@ -63,7 +63,7 @@ void ModelLoader::load_index() {
     }
 }
 
-Tensor ModelLoader::load_tensor(const std::string& name, int device_id) {
+Tensor ModelLoader::load_tensor(const std::string& name, int device_id, DType dtype) {
     auto it = index_.find(name);
     if (it == index_.end()) {
         throw std::runtime_error("Tensor not found: " + name);
@@ -72,7 +72,7 @@ Tensor ModelLoader::load_tensor(const std::string& name, int device_id) {
     const TensorInfo& info = it->second;
     
     // Create tensor with shape
-    Tensor tensor(info.shape, device_id);
+    Tensor tensor(info.shape, device_id, dtype);
     
     // Open file and seek to tensor data
     std::ifstream file(model_file_, std::ios::binary);
@@ -88,9 +88,19 @@ Tensor ModelLoader::load_tensor(const std::string& name, int device_id) {
     file.close();
     
     CHECK_CUDA(cudaSetDevice(device_id));
-    CHECK_CUDA(cudaMemcpyAsync(tensor.data(), host_buf, info.size,
-                               cudaMemcpyHostToDevice, 0));
-    CHECK_CUDA(cudaStreamSynchronize(0));
+    if (dtype == DType::kFloat32) {
+        CHECK_CUDA(cudaMemcpyAsync(tensor.data(), host_buf, info.size,
+                                   cudaMemcpyHostToDevice, 0));
+        CHECK_CUDA(cudaStreamSynchronize(0));
+    } else {
+        float* tmp_fp32 = nullptr;
+        CHECK_CUDA(cudaMalloc(&tmp_fp32, info.size));
+        CHECK_CUDA(cudaMemcpyAsync(tmp_fp32, host_buf, info.size,
+                                   cudaMemcpyHostToDevice, 0));
+        convert_fp32_to_fp16_device(tmp_fp32, tensor.data_half(), tensor.size(), device_id, 0);
+        CHECK_CUDA(cudaStreamSynchronize(0));
+        CHECK_CUDA(cudaFree(tmp_fp32));
+    }
     CHECK_CUDA(cudaFreeHost(host_buf));
     
     return tensor;

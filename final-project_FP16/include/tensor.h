@@ -5,6 +5,8 @@
 #include <string>
 #include <memory>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
+#include <stdexcept>
 
 /* Macro for checking CUDA errors */
 #define CHECK_CUDA(call)                                                 \
@@ -17,6 +19,19 @@
     }                                                                    \
   } while (0)
 
+// Supported tensor data types
+enum class DType {
+    kFloat32 = 0,
+    kFloat16 = 1,
+};
+
+using half = __half;
+
+// Conversion helpers (implemented in tensor.cu)
+void convert_fp32_to_fp16_device(const float* src, half* dst, size_t n,
+                                 int device_id, cudaStream_t stream = 0);
+void convert_fp16_to_fp32_device(const half* src, float* dst, size_t n,
+                                 int device_id, cudaStream_t stream = 0);
 
 // Forward declaration
 class ModelLoader;
@@ -25,8 +40,10 @@ class Tensor {
 public:
     // Constructors
     Tensor();
-    Tensor(const std::vector<size_t>& shape, int device_id = 0);
-    Tensor(const std::vector<size_t>& shape, float* data, bool copy = true, int device_id = 0);
+    Tensor(const std::vector<size_t>& shape, int device_id = 0,
+           DType dtype = DType::kFloat32);
+    Tensor(const std::vector<size_t>& shape, void* data, bool copy = true,
+           int device_id = 0, DType dtype = DType::kFloat32);
     ~Tensor();
     
     // Copy constructor and assignment
@@ -42,13 +59,20 @@ public:
     const std::vector<size_t>& shape() const { return shape_; }
     size_t size() const { return size_; }
     size_t size(int dim) const;
+    DType dtype() const { return dtype_; }
+    size_t element_size() const;
+    size_t nbytes() const { return size_ * element_size(); }
     int device_id() const { return device_id_; }
     
     // Data access
-    float* data() { return data_; }
-    const float* data() const { return data_; }
-    float& operator[](size_t idx) { return data_[idx]; }
-    const float& operator[](size_t idx) const { return data_[idx]; }
+    float* data();
+    const float* data() const;
+    half* data_half();
+    const half* data_half() const;
+    void* raw_data() { return data_; }
+    const void* raw_data() const { return data_; }
+    float& operator[](size_t idx);
+    const float& operator[](size_t idx) const;
     
     // Element access
     float& at(size_t i);
@@ -66,7 +90,9 @@ public:
     Tensor view(const std::vector<size_t>& new_shape) const;
     
     // IO operations
-    static Tensor load_from_file(const std::string& filename, int device_id = 0, ModelLoader* loader = nullptr);
+    static Tensor load_from_file(const std::string& filename, int device_id = 0,
+                                 ModelLoader* loader = nullptr,
+                                 DType dtype = DType::kFloat32);
     void save_to_file(const std::string& filename) const;
     
     // Tensor operations
@@ -81,18 +107,21 @@ public:
     
     // Device transfer
     Tensor to(int new_device_id, cudaStream_t stream = 0) const;
+    Tensor to_dtype(DType target_dtype, cudaStream_t stream = 0) const;
 
 private:
     std::vector<size_t> shape_;
     size_t size_;
-    float* data_;
+    void* data_;
     bool owns_data_;
+    DType dtype_;
     int device_id_;
     
     void allocate();
     void deallocate();
     size_t compute_size() const;
     size_t compute_stride(int dim) const;
+    void ensure_dtype(DType expected) const;
 };
 
 void tensor_copy_peer(Tensor& dst, const Tensor& src, cudaStream_t stream = 0);

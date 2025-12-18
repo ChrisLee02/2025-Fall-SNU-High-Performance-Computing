@@ -14,7 +14,8 @@ public:
     ~ModelLoader();
     
     // Load a tensor by name
-    Tensor load_tensor(const std::string& name, int device_id);
+    Tensor load_tensor(const std::string& name, int device_id,
+                       DType dtype = DType::kFloat32);
     
     // Check if tensor exists
     bool has_tensor(const std::string& name) const;
