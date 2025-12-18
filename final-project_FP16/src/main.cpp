@@ -177,7 +177,7 @@ int main(int argc, char* argv[]) {
 
     // Load model
     if (mpi_rank == 0) fprintf(stdout, "Loading model from %s...", model_file.c_str());
-    LFM2Model model(model_file, mpi_rank);
+    auto model = std::make_unique<LFM2Model>(model_file, mpi_rank);
 
     /* Warm-up */
     if (run_warmup) {
@@ -188,7 +188,7 @@ int main(int argc, char* argv[]) {
         MPI_Barrier(MPI_COMM_WORLD);
 
         for (int i = 0; i < 2; ++i) {
-            model.forward(inputs, outputs, node_samples, seq_length);
+            model->forward(inputs, outputs, node_samples, seq_length);
         }
 
         for (int d = 0; d < 4; ++d) {
@@ -217,7 +217,7 @@ int main(int argc, char* argv[]) {
 
     if (mpi_rank == 0) st = get_time();
 
-    model.forward(inputs, outputs, node_samples, seq_length);    
+    model->forward(inputs, outputs, node_samples, seq_length);    
 
     // Gather results to rank 0
     const int send_count = node_samples * VOCAB_SIZE;

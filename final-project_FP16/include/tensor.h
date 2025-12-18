@@ -107,7 +107,6 @@ public:
     
     // Device transfer
     Tensor to(int new_device_id, cudaStream_t stream = 0) const;
-    Tensor to_dtype(DType target_dtype, cudaStream_t stream = 0) const;
 
 private:
     std::vector<size_t> shape_;
