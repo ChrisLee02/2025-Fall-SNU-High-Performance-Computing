@@ -15,23 +15,9 @@ extern std::unique_ptr<ModelLoader> g_model_loader;
 
 namespace {
 
-__global__ void fill_kernel(scalar_t* data, float value, size_t n) {
+__global__ void fill_kernel(float* data, float value, size_t n) {
     size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) data[idx] = __float2half(value);
-}
-
-__global__ void fp32_to_fp16_kernel(const float* src, scalar_t* dst, size_t n) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        dst[idx] = __float2half(src[idx]);
-    }
-}
-
-__global__ void fp16_to_fp32_kernel(const scalar_t* src, float* dst, size_t n) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        dst[idx] = __half2float(src[idx]);
-    }
+    if (idx < n) data[idx] = value;
 }
 
 // __global__ void copy_kernel(const float* src, float* dst, size_t n) {
@@ -50,14 +36,14 @@ Tensor::Tensor(const std::vector<size_t>& shape, int device_id)
     allocate();
 }
 
-Tensor::Tensor(const std::vector<size_t>& shape, scalar_t* data, bool copy, int device_id)
+Tensor::Tensor(const std::vector<size_t>& shape, float* data, bool copy, int device_id)
     : shape_(shape), size_(0), data_(nullptr), owns_data_(copy), device_id_(device_id) {
     size_ = compute_size();
     if (copy) {
         allocate();
         cudaStream_t stream = 0;
         CHECK_CUDA(cudaSetDevice(device_id_));
-        CHECK_CUDA(cudaMemcpyAsync(data_, data, size_ * sizeof(scalar_t),
+        CHECK_CUDA(cudaMemcpyAsync(data_, data, size_ * sizeof(float),
                                    cudaMemcpyDeviceToDevice, stream));
         CHECK_CUDA(cudaStreamSynchronize(stream));
     } else {
@@ -75,7 +61,7 @@ Tensor::Tensor(const Tensor& other)
     if (other.size_ > 0) {
         allocate();
         CHECK_CUDA(cudaSetDevice(device_id_));
-        CHECK_CUDA(cudaMemcpyAsync(data_, other.data_, size_ * sizeof(scalar_t),
+        CHECK_CUDA(cudaMemcpyAsync(data_, other.data_, size_ * sizeof(float),
                                    cudaMemcpyDeviceToDevice, 0));
         CHECK_CUDA(cudaStreamSynchronize(0));
     }
@@ -92,7 +78,7 @@ Tensor& Tensor::operator=(const Tensor& other) {
         if (other.size_ > 0) {
             allocate();
             CHECK_CUDA(cudaSetDevice(device_id_));
-            CHECK_CUDA(cudaMemcpyAsync(data_, other.data_, size_ * sizeof(scalar_t),
+            CHECK_CUDA(cudaMemcpyAsync(data_, other.data_, size_ * sizeof(float),
                                        cudaMemcpyDeviceToDevice, 0));
             CHECK_CUDA(cudaStreamSynchronize(0));
         }
@@ -131,7 +117,7 @@ Tensor& Tensor::operator=(Tensor&& other) noexcept {
 void Tensor::allocate() {
     if (size_ > 0) {
         CHECK_CUDA(cudaSetDevice(device_id_));
-        CHECK_CUDA(cudaMalloc(&data_, size_ * sizeof(scalar_t)));
+        CHECK_CUDA(cudaMalloc(&data_, size_ * sizeof(float)));
     }
 }
 
@@ -165,35 +151,35 @@ size_t Tensor::compute_stride(int dim) const {
 }
 
 // Element access
-scalar_t& Tensor::at(size_t i) {
+float& Tensor::at(size_t i) {
     return data_[i];
 }
 
-scalar_t& Tensor::at(size_t i, size_t j) {
+float& Tensor::at(size_t i, size_t j) {
     return data_[i * shape_[1] + j];
 }
 
-scalar_t& Tensor::at(size_t i, size_t j, size_t k) {
+float& Tensor::at(size_t i, size_t j, size_t k) {
     return data_[(i * shape_[1] + j) * shape_[2] + k];
 }
 
-scalar_t& Tensor::at(size_t i, size_t j, size_t k, size_t l) {
+float& Tensor::at(size_t i, size_t j, size_t k, size_t l) {
     return data_[((i * shape_[1] + j) * shape_[2] + k) * shape_[3] + l];
 }
 
-const scalar_t& Tensor::at(size_t i) const {
+const float& Tensor::at(size_t i) const {
     return data_[i];
 }
 
-const scalar_t& Tensor::at(size_t i, size_t j) const {
+const float& Tensor::at(size_t i, size_t j) const {
     return data_[i * shape_[1] + j];
 }
 
-const scalar_t& Tensor::at(size_t i, size_t j, size_t k) const {
+const float& Tensor::at(size_t i, size_t j, size_t k) const {
     return data_[(i * shape_[1] + j) * shape_[2] + k];
 }
 
-const scalar_t& Tensor::at(size_t i, size_t j, size_t k, size_t l) const {
+const float& Tensor::at(size_t i, size_t j, size_t k, size_t l) const {
     return data_[((i * shape_[1] + j) * shape_[2] + k) * shape_[3] + l];
 }
 
@@ -257,12 +243,8 @@ Tensor Tensor::load_from_file(const std::string& filename, int device_id, ModelL
     std::vector<float> host_buf(tensor.size());
     file.read(reinterpret_cast<char*>(host_buf.data()), tensor.size() * sizeof(float));
     CHECK_CUDA(cudaSetDevice(device_id));
-    std::vector<scalar_t> host_half(tensor.size());
-    for (size_t i = 0; i < tensor.size(); ++i) {
-        host_half[i] = __float2half(host_buf[i]);
-    }
-    CHECK_CUDA(cudaMemcpyAsync(tensor.data(), host_half.data(),
-                               tensor.size() * sizeof(scalar_t),
+    CHECK_CUDA(cudaMemcpyAsync(tensor.data(), host_buf.data(),
+                               tensor.size() * sizeof(float),
                                cudaMemcpyHostToDevice, 0));
     CHECK_CUDA(cudaStreamSynchronize(0));
     
@@ -287,16 +269,12 @@ void Tensor::save_to_file(const std::string& filename) const {
     }
     
     // Write data
-    std::vector<scalar_t> host_buf(size_);
+    std::vector<float> host_buf(size_);
     CHECK_CUDA(cudaSetDevice(device_id_));
-    CHECK_CUDA(cudaMemcpyAsync(host_buf.data(), data_, size_ * sizeof(scalar_t),
+    CHECK_CUDA(cudaMemcpyAsync(host_buf.data(), data_, size_ * sizeof(float),
                                cudaMemcpyDeviceToHost, 0));
     CHECK_CUDA(cudaStreamSynchronize(0));
-    std::vector<float> host_fp32(size_);
-    for (size_t i = 0; i < size_; ++i) {
-        host_fp32[i] = __half2float(host_buf[i]);
-    }
-    file.write(reinterpret_cast<const char*>(host_fp32.data()), size_ * sizeof(float));
+    file.write(reinterpret_cast<const char*>(host_buf.data()), size_ * sizeof(float));
     
     file.close();
 }
@@ -318,7 +296,7 @@ void Tensor::fill(float value) {
 void Tensor::zero() {
     if (data_ != nullptr && size_ > 0) {
         CHECK_CUDA(cudaSetDevice(device_id_));
-        CHECK_CUDA(cudaMemset(data_, 0, size_ * sizeof(scalar_t)));
+        CHECK_CUDA(cudaMemset(data_, 0, size_ * sizeof(float)));
     }
 }
 
@@ -345,20 +323,5 @@ void tensor_copy_peer(Tensor& dst, const Tensor& src, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(dst.device_id()));
     CHECK_CUDA(cudaMemcpyPeerAsync(dst.data(), dst.device_id(),
                                    src.data(), src.device_id(),
-                                   dst.size() * sizeof(scalar_t), stream));
-}
-
-void copy_fp32_to_device_half(const float* host_src, size_t n, scalar_t* dst_dev, int device_id) {
-    if (n == 0 || dst_dev == nullptr || host_src == nullptr) return;
-    CHECK_CUDA(cudaSetDevice(device_id));
-    float* tmp_dev = nullptr;
-    CHECK_CUDA(cudaMalloc(&tmp_dev, n * sizeof(float)));
-    CHECK_CUDA(cudaMemcpyAsync(tmp_dev, host_src, n * sizeof(float),
-                               cudaMemcpyHostToDevice, 0));
-    const int threads = 256;
-    int blocks = static_cast<int>((n + threads - 1) / threads);
-    fp32_to_fp16_kernel<<<blocks, threads>>>(tmp_dev, dst_dev, n);
-    CHECK_CUDA(cudaGetLastError());
-    CHECK_CUDA(cudaFree(tmp_dev));
-    CHECK_CUDA(cudaStreamSynchronize(0));
+                                   dst.size() * sizeof(float), stream));
 }

@@ -86,10 +86,11 @@ Tensor ModelLoader::load_tensor(const std::string& name, int device_id) {
     CHECK_CUDA(cudaMallocHost(&host_buf, info.size));
     file.read(reinterpret_cast<char*>(host_buf), info.size);
     file.close();
-
-    size_t numel = tensor.size();
     
-    copy_fp32_to_device_half(host_buf, numel, tensor.data(), device_id);
+    CHECK_CUDA(cudaSetDevice(device_id));
+    CHECK_CUDA(cudaMemcpyAsync(tensor.data(), host_buf, info.size,
+                               cudaMemcpyHostToDevice, 0));
+    CHECK_CUDA(cudaStreamSynchronize(0));
     CHECK_CUDA(cudaFreeHost(host_buf));
     
     return tensor;

@@ -48,11 +48,11 @@ private:
     Tensor w1_;  // up projection
     Tensor w3_;  // gate projection
     Tensor w2_;  // down projection
-    scalar_t* gate_buf_ = nullptr;
-    scalar_t* gate_silu_buf_ = nullptr;
-    scalar_t* up_buf_ = nullptr;
-    scalar_t* hidden_buf_ = nullptr;
-    scalar_t* y_flat_buf_ = nullptr;
+    float* gate_buf_ = nullptr;
+    float* gate_silu_buf_ = nullptr;
+    float* up_buf_ = nullptr;
+    float* hidden_buf_ = nullptr;
+    float* y_flat_buf_ = nullptr;
 };
 
 // Sparse MoE Block
@@ -67,25 +67,25 @@ private:
     Tensor gate_;  // router
     std::vector<MLP> experts_;
     Tensor expert_bias_;  // optional
-    scalar_t** w1_ptrs_ = nullptr;
-    scalar_t** w2_ptrs_ = nullptr;
-    scalar_t** w3_ptrs_ = nullptr;
-    scalar_t* router_logits_buf_ = nullptr;
+    float** w1_ptrs_ = nullptr;
+    float** w2_ptrs_ = nullptr;
+    float** w3_ptrs_ = nullptr;
+    float* router_logits_buf_ = nullptr;
     int* topk_idx_buf_ = nullptr;
-    scalar_t* topk_weight_buf_ = nullptr;
+    float* topk_weight_buf_ = nullptr;
     int* expert_counts_ = nullptr;
     int* expert_offsets_ = nullptr;
     int* expert_cursors_ = nullptr;
     int* sorted_tok_k_ = nullptr;
     int* pos_of_tok_k_ = nullptr;
-    scalar_t* x_routed_buf_ = nullptr;
-    scalar_t* gate_buf_ = nullptr;
-    scalar_t* up_buf_ = nullptr;
-    scalar_t* gate_silu_buf_ = nullptr;
-    scalar_t* hidden_buf_ = nullptr;
-    scalar_t* y_routed_buf_ = nullptr;
-    scalar_t* gate_out_buf_ = nullptr;
-    scalar_t* y_flat_buf_ = nullptr;
+    float* x_routed_buf_ = nullptr;
+    float* gate_buf_ = nullptr;
+    float* up_buf_ = nullptr;
+    float* gate_silu_buf_ = nullptr;
+    float* hidden_buf_ = nullptr;
+    float* y_routed_buf_ = nullptr;
+    float* gate_out_buf_ = nullptr;
+    float* y_flat_buf_ = nullptr;
 };
 
 // Multi-Head Attention
@@ -103,22 +103,22 @@ private:
     std::unique_ptr<RMSNorm> q_layernorm_;
     std::unique_ptr<RMSNorm> k_layernorm_;
     int layer_idx_;
-    scalar_t* qkv_proj_out_buf_ = nullptr;
-    scalar_t* q_proj_out_buf_ = nullptr;
-    scalar_t* k_proj_out_buf_ = nullptr;
-    scalar_t* v_proj_out_buf_ = nullptr;
-    scalar_t* q_normed_buf_ = nullptr;
-    scalar_t* k_normed_buf_ = nullptr;
-    scalar_t* q_buf_ = nullptr;
-    scalar_t* k_buf_ = nullptr;
-    scalar_t* v_buf_ = nullptr;
-    scalar_t* k_repeated_buf_ = nullptr;
-    scalar_t* v_repeated_buf_ = nullptr;
-    scalar_t* scores_buf_ = nullptr;
-    scalar_t* attn_weights_buf_ = nullptr;
-    scalar_t* attn_output_buf_ = nullptr;
-    scalar_t* attn_transposed_buf_ = nullptr;
-    scalar_t* output_flat_buf_ = nullptr;
+    float* qkv_proj_out_buf_ = nullptr;
+    float* q_proj_out_buf_ = nullptr;
+    float* k_proj_out_buf_ = nullptr;
+    float* v_proj_out_buf_ = nullptr;
+    float* q_normed_buf_ = nullptr;
+    float* k_normed_buf_ = nullptr;
+    float* q_buf_ = nullptr;
+    float* k_buf_ = nullptr;
+    float* v_buf_ = nullptr;
+    float* k_repeated_buf_ = nullptr;
+    float* v_repeated_buf_ = nullptr;
+    float* scores_buf_ = nullptr;
+    float* attn_weights_buf_ = nullptr;
+    float* attn_output_buf_ = nullptr;
+    float* attn_transposed_buf_ = nullptr;
+    float* output_flat_buf_ = nullptr;
 };
 
 // Short Convolution (Mamba-style)
@@ -137,15 +137,15 @@ private:
     Tensor out_proj_weight_;
     Tensor out_proj_bias_;
     int layer_idx_;
-    scalar_t* in_proj_out_buf_ = nullptr;
-    scalar_t* B_buf_ = nullptr;
-    scalar_t* C_buf_ = nullptr;
-    scalar_t* x_gate_buf_ = nullptr;
-    scalar_t* Bx_buf_ = nullptr;
-    scalar_t* conv_out_buf_ = nullptr;
-    scalar_t* y_pre_buf_ = nullptr;
-    scalar_t* y_pre_transposed_buf_ = nullptr;
-    scalar_t* y_flat_buf_ = nullptr;
+    float* in_proj_out_buf_ = nullptr;
+    float* B_buf_ = nullptr;
+    float* C_buf_ = nullptr;
+    float* x_gate_buf_ = nullptr;
+    float* Bx_buf_ = nullptr;
+    float* conv_out_buf_ = nullptr;
+    float* y_pre_buf_ = nullptr;
+    float* y_pre_transposed_buf_ = nullptr;
+    float* y_flat_buf_ = nullptr;
 };
 
 // Decoder Layer
@@ -175,10 +175,10 @@ private:
     // Either MoE block (layers >= 2) or dense MLP (layers 0-1)
     std::unique_ptr<SparseMoeBlock> moe_block_;
     std::unique_ptr<MLP> dense_mlp_;
-    scalar_t* normed_input_buf_ = nullptr;
-    scalar_t* attn_output_buf_ = nullptr;
-    scalar_t* hidden_states_buf_ = nullptr;
-    scalar_t* normed_hidden_buf_ = nullptr;
-    scalar_t* ffn_output_buf_ = nullptr;
-    scalar_t* router_logits_buf_ = nullptr;
+    float* normed_input_buf_ = nullptr;
+    float* attn_output_buf_ = nullptr;
+    float* hidden_states_buf_ = nullptr;
+    float* normed_hidden_buf_ = nullptr;
+    float* ffn_output_buf_ = nullptr;
+    float* router_logits_buf_ = nullptr;
 };

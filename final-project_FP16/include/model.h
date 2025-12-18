@@ -55,12 +55,11 @@ private:
     std::array<std::unique_ptr<RotaryEmbedding>, kNumStages> rotary_embeds_;
 
     // Persistent stage buffers
-    std::array<scalar_t*, kNumStages> cos_buf_{};
-    std::array<scalar_t*, kNumStages> sin_buf_{};
-    std::array<std::array<std::array<scalar_t*, 2>, kNumStages>, kMaxMicrobatches> stage_hidden_bufs_{};
-    std::array<std::array<scalar_t*, kNumStages>, kMaxMicrobatches> stage_mask_bufs_{};
-    std::array<scalar_t*, kMaxMicrobatches> logits_bufs_{};
-    std::array<float*, kMaxMicrobatches> logits_fp32_bufs_{};
+    std::array<float*, kNumStages> cos_buf_{};
+    std::array<float*, kNumStages> sin_buf_{};
+    std::array<std::array<std::array<float*, 2>, kNumStages>, kMaxMicrobatches> stage_hidden_bufs_{};
+    std::array<std::array<float*, kNumStages>, kMaxMicrobatches> stage_mask_bufs_{};
+    std::array<float*, kMaxMicrobatches> logits_bufs_{};
     int* ids_dev_ = nullptr;
     
     // Helper functions
