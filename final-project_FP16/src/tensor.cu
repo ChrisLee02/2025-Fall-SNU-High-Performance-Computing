@@ -373,23 +373,6 @@ Tensor Tensor::to(int new_device_id, cudaStream_t stream) const {
     return result;
 }
 
-Tensor Tensor::to_dtype(DType target_dtype, cudaStream_t stream) const {
-    if (target_dtype == dtype_) {
-        return Tensor(*this);
-    }
-    Tensor result(shape_, device_id_, target_dtype);
-    CHECK_CUDA(cudaSetDevice(device_id_));
-    if (dtype_ == DType::kFloat32 && target_dtype == DType::kFloat16) {
-        convert_fp32_to_fp16_device(static_cast<const float*>(data_), result.data_half(), size_, device_id_, stream);
-    } else if (dtype_ == DType::kFloat16 && target_dtype == DType::kFloat32) {
-        convert_fp16_to_fp32_device(static_cast<const half*>(data_), result.data(), size_, device_id_, stream);
-    } else {
-        throw std::runtime_error("Unsupported dtype conversion");
-    }
-    CHECK_CUDA(cudaStreamSynchronize(stream));
-    return result;
-}
-
 void tensor_copy_peer(Tensor& dst, const Tensor& src, cudaStream_t stream) {
     if (dst.size() != src.size()) {
         throw std::runtime_error("tensor_copy_peer size mismatch");
