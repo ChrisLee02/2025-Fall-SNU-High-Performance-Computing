@@ -109,7 +109,28 @@ namespace tensor_ops {
                                              int K,
                                              int N,
                                              cudaStream_t stream);
+    void moe_grouped_double_fused_gate_up(const float* A_packed,
+                               float** B_gate_ptrs,   
+                               float** B_up_ptrs,     
+                               float* C_packed,       
+                               const int* expert_offsets,
+                               const int* expert_counts,
+                               int topk_total,
+                               int K,
+                               int N,
+                               cudaStream_t stream);
+    void mlp_fused_gate_up(const Tensor& x,
+                           const Tensor& w1, 
+                           const Tensor& w3, 
+                           Tensor& y, 
+                           cudaStream_t stream);
     void matmul(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0);
+    void run_fused_short_conv(const Tensor& in_proj, 
+                              const Tensor& conv_weight, 
+                              const Tensor* conv_bias, 
+                              Tensor& out, 
+                              int kernel_size, 
+                              cudaStream_t stream = 0);
     void matmul_transposed(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream = 0); // c = a @ b^T
     
     // Element-wise operations

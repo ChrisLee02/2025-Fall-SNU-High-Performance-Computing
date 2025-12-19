@@ -254,27 +254,6 @@ __global__ void scatter_reduce_kernel(
     y_flat[token * hidden_size + h] = acc;
 }
 
-__global__ void split_and_transpose_kernel(const float* __restrict__ in,
-                                           float* __restrict__ b_out,
-                                           float* __restrict__ c_out,
-                                           float* __restrict__ gate_out,
-                                           int batch, int seq_len, int hidden_size) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    size_t total_elements = (size_t)batch * hidden_size * seq_len;
-    if (idx >= total_elements) return;
-
-    int s = idx % seq_len;
-    int h = (idx / seq_len) % hidden_size;
-    int b = idx / (seq_len * hidden_size);
-
-    size_t row = (size_t)b * seq_len + s;
-    size_t in_offset_base = row * (3 * hidden_size);
-
-    b_out[idx]    = in[in_offset_base + h];
-    c_out[idx]    = in[in_offset_base + h + hidden_size];
-    gate_out[idx] = in[in_offset_base + h + 2 * hidden_size];
-}
-
 } // namespace
 
 // Global model loader (definition)
@@ -332,19 +311,15 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     // Flatten batch and seq_len
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
-    // gate = silu(x @ w1.T)
-    Tensor gate({batch * seq_len, intermediate_size}, gate_buf_, false, device_id_);
-    tensor_ops::matmul_transposed(x_flat, w1_, gate, stream);
-    Tensor gate_silu({batch * seq_len, intermediate_size}, gate_silu_buf_, false, device_id_);
-    tensor_ops::silu(gate, gate_silu, stream);
-    
-    // up = x @ w3.T
-    Tensor up({batch * seq_len, intermediate_size}, up_buf_, false, device_id_);
-    tensor_ops::matmul_transposed(x_flat, w3_, up, stream);
-    
-    // hidden = gate_silu * up
     Tensor hidden({batch * seq_len, intermediate_size}, hidden_buf_, false, device_id_);
-    tensor_ops::mul(gate_silu, up, hidden, stream);
+    
+    tensor_ops::mlp_fused_gate_up(
+        x_flat, 
+        w1_,   // Gate Weights (B_gate)
+        w3_,   // Up Weights (B_up)
+        hidden, 
+        stream
+    );
     
     // y = hidden @ w2.T
     Tensor y_flat({batch * seq_len, hidden_size}, y_flat_buf_, false, device_id_);
@@ -523,19 +498,18 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
             num_tokens);
     CHECK_CUDA(cudaGetLastError());
 
-    Tensor gate({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, gate_buf_, false, device_id_);
-    Tensor up({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, up_buf_, false, device_id_);
-
-    tensor_ops::moe_grouped_matmul_transposed(x_routed_buf_, w1_ptrs_, gate_buf_, expert_offsets_, expert_counts_,
-                                  topk_total, static_cast<int>(hidden_size), MOE_INTERMEDIATE_SIZE, stream);
-    tensor_ops::moe_grouped_matmul_transposed(x_routed_buf_, w3_ptrs_, up_buf_, expert_offsets_, expert_counts_,
-                                  topk_total, static_cast<int>(hidden_size), MOE_INTERMEDIATE_SIZE, stream);
-
-    Tensor gate_silu({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, gate_silu_buf_, false, device_id_);
-    tensor_ops::silu(gate, gate_silu, stream);
-
-    Tensor hidden({static_cast<size_t>(topk_total), MOE_INTERMEDIATE_SIZE}, hidden_buf_, false, device_id_);
-    tensor_ops::mul(gate_silu, up, hidden, stream);
+    tensor_ops::moe_grouped_double_fused_gate_up(
+        x_routed_buf_, 
+        w1_ptrs_,      
+        w3_ptrs_,      
+        hidden_buf_,   
+        expert_offsets_, 
+        expert_counts_,
+        topk_total, 
+        static_cast<int>(hidden_size), 
+        MOE_INTERMEDIATE_SIZE, 
+        stream
+    );
 
     tensor_ops::moe_grouped_matmul_transposed(hidden_buf_, w2_ptrs_, y_routed_buf_, expert_offsets_, expert_counts_,
                                   topk_total, MOE_INTERMEDIATE_SIZE, static_cast<int>(hidden_size), stream);
@@ -873,20 +847,17 @@ ShortConv::~ShortConv() {
 
 void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(device_id_));
-    // x: (batch, seq_len, hidden_size)
 
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
+    size_t kernel_size = conv_weight_.size(2);
     
-    // Flatten for matmul
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
-    // in_proj: (batch*seq_len, hidden_size) @ (3*hidden_size, hidden_size)^T -> (batch*seq_len, 3*hidden_size)
     Tensor in_proj_out({batch * seq_len, 3 * hidden_size}, in_proj_out_buf_, false, device_id_);
     tensor_ops::matmul_transposed(x_flat, in_proj_weight_, in_proj_out, stream);
     
-    // Add bias if present
     if (USE_CONV_BIAS && in_proj_bias_.size() > 0) {
         int total = static_cast<int>(batch * seq_len * 3 * hidden_size);
         add_bias_kernel<<<(total + BLOCK - 1) / BLOCK, BLOCK, 0, stream>>>(in_proj_out.data(),
@@ -896,44 +867,32 @@ void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
         CHECK_CUDA(cudaGetLastError());
     }
     
-    Tensor B({batch, hidden_size, seq_len}, B_buf_, false, device_id_);
-    Tensor C({batch, hidden_size, seq_len}, C_buf_, false, device_id_);
-    Tensor x_gate({batch, hidden_size, seq_len}, x_gate_buf_, false, device_id_);
-
-    size_t total_elems = batch * hidden_size * seq_len;
-    int threads = 256;
-    int blocks = static_cast<int>((total_elems + threads - 1) / threads);
-    split_and_transpose_kernel<<<blocks, threads, 0, stream>>>(
-        in_proj_out.data(),
-        B.data(),
-        C.data(),
-        x_gate.data(),
-        static_cast<int>(batch),
-        static_cast<int>(seq_len),
-        static_cast<int>(hidden_size));
-    CHECK_CUDA(cudaGetLastError());
-
-    // Bx = B * x_gate (element-wise)
-    Tensor Bx({batch, hidden_size, seq_len}, Bx_buf_, false, device_id_);
-    tensor_ops::mul(B, x_gate, Bx, stream);
+    Tensor y_pre_flat({batch * seq_len, hidden_size}, y_flat_buf_, false, device_id_);
     
-    // Apply causal conv1d on Bx (expects: batch, channels, seq_len)
-    Tensor conv_out({batch, hidden_size, seq_len}, conv_out_buf_, false, device_id_);
-    tensor_ops::causal_conv1d(Bx, conv_weight_, USE_CONV_BIAS ? &conv_bias_ : nullptr, conv_out, stream);
+    tensor_ops::run_fused_short_conv(
+        in_proj_out,
+        conv_weight_,
+        USE_CONV_BIAS ? &conv_bias_ : nullptr,
+        y_pre_flat,
+        (int)kernel_size,
+        stream
+    );
     
-    // y_pre = C * conv_out (element-wise)
-    Tensor y_pre({batch, hidden_size, seq_len}, y_pre_buf_, false, device_id_);
-    tensor_ops::mul(C, conv_out, y_pre, stream);
-    
-    Tensor y_pre_transposed({batch, seq_len, hidden_size}, y_pre_transposed_buf_, false, device_id_);
-    tensor_ops::transpose_bsh_to_bhs(y_pre, y_pre_transposed, stream);
-    
-    // out_proj: (batch*seq_len, hidden_size) @ (hidden_size, hidden_size)^T -> (batch*seq_len, hidden_size)
-    Tensor y_pre_flat = y_pre_transposed.view({batch * seq_len, hidden_size});
     Tensor y_flat({batch * seq_len, hidden_size}, y_flat_buf_, false, device_id_);
-    tensor_ops::matmul_transposed(y_pre_flat, out_proj_weight_, y_flat, stream);
     
-    // Add bias if present
+    Tensor y_intermediate({batch * seq_len, hidden_size}, y_pre_transposed_buf_, false, device_id_);
+    
+    tensor_ops::run_fused_short_conv(
+        in_proj_out,
+        conv_weight_,
+        USE_CONV_BIAS ? &conv_bias_ : nullptr,
+        y_intermediate,
+        (int)kernel_size,
+        stream
+    );
+
+    tensor_ops::matmul_transposed(y_intermediate, out_proj_weight_, y_flat, stream);
+    
     if (USE_CONV_BIAS && out_proj_bias_.size() > 0) {
         int total = static_cast<int>(batch * seq_len * hidden_size);
         add_bias_kernel<<<(total + BLOCK - 1) / BLOCK, BLOCK, 0, stream>>>(y_flat.data(),
@@ -943,7 +902,6 @@ void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
         CHECK_CUDA(cudaGetLastError());
     }
     
-    // Reshape back to (batch, seq_len, hidden_size)
     if (y.data() != y_flat.data()) {
         CHECK_CUDA(cudaMemcpyAsync(y.data(), y_flat.data(),
                                    batch * seq_len * hidden_size * sizeof(float),
