@@ -22,26 +22,22 @@ double get_time() {
   return tv.tv_sec + tv.tv_nsec * 1e-9;
 }
 
-// Helper function to read int32 from file
 int32_t read_int32(std::ifstream& file) {
     int32_t value;
     file.read(reinterpret_cast<char*>(&value), sizeof(int32_t));
     return value;
 }
 
-// Helper function to read float from file
 float read_float(std::ifstream& file) {
     float value;
     file.read(reinterpret_cast<char*>(&value), sizeof(float));
     return value;
 }
 
-// Helper function to write int32 to file
 void write_int32(std::ofstream& file, int32_t value) {
     file.write(reinterpret_cast<const char*>(&value), sizeof(int32_t));
 }
 
-// Helper function to write float to file
 void write_float(std::ofstream& file, float value) {
     file.write(reinterpret_cast<const char*>(&value), sizeof(float));
 }
@@ -99,7 +95,6 @@ int main(int argc, char* argv[]) {
 
     parse_args(argc, argv);
     
-    // Configuration
     std::string model_file = "/mnt/ramdisk/model.bin";
     std::string input_file = "data/inputs.bin";
     std::string output_file = "data/outputs.bin";
@@ -130,7 +125,6 @@ int main(int argc, char* argv[]) {
         fprintf(stdout, "\n");
     }
 
-    // devide io range from node 0 to 3
     int node_samples = (num_samples / mpi_size);
     
     int node_start = mpi_rank * node_samples;
@@ -141,20 +135,17 @@ int main(int argc, char* argv[]) {
     } else {
         node_end = (mpi_rank + 1) * node_samples;
     }
+
     node_samples = node_end - node_start;
-    
-    
+      
     if (node_samples == 0) {
         MPI_Finalize();
         return 0;
     }
-    
-    
+       
     cudaMallocHost(&inputs, (node_end - node_start) * seq_length * sizeof(int));
-    // outputs -> will be gathered to node 0's outputs    
     CHECK_CUDA(cudaMallocHost(&outputs, num_samples * VOCAB_SIZE * sizeof(float)));
 
-    // Load inputs
     long long header_offset = 2 * sizeof(int32_t);
     infile.seekg(header_offset + (long long)node_start * seq_length * sizeof(int32_t), std::ios::beg);
     for (int i = 0; i < node_samples; i++) {
@@ -166,7 +157,6 @@ int main(int argc, char* argv[]) {
             break;
         }
         
-        // Copy to pinned memory buffer
         for (int j = 0; j < seq_length; j++) {
             inputs[i * seq_length + j] = static_cast<int>(temp_input[j]);
         }
@@ -175,11 +165,9 @@ int main(int argc, char* argv[]) {
     infile.close();
 
 
-    // Load model
     if (mpi_rank == 0) fprintf(stdout, "Loading model from %s...", model_file.c_str());
     LFM2Model model(model_file, mpi_rank);
 
-    /* Warm-up */
     if (run_warmup) {
         if(mpi_rank == 0) {
             fprintf(stdout, "Warming up...");
@@ -203,10 +191,6 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    ////////////////////////////////////////////////////////////////////
-    // MODEL COMPUTATION                                              //
-    ////////////////////////////////////////////////////////////////////
-
     double st = 0.0, et = 0.0;
 
     if (mpi_rank == 0) {
@@ -219,7 +203,6 @@ int main(int argc, char* argv[]) {
 
     model.forward(inputs, outputs, node_samples, seq_length);    
 
-    // Gather results to rank 0
     const int send_count = node_samples * VOCAB_SIZE;
     if (mpi_rank == 0) {
         MPI_Gather(MPI_IN_PLACE, 0, MPI_DATATYPE_NULL,
@@ -235,19 +218,13 @@ int main(int argc, char* argv[]) {
 
     if (mpi_rank == 0) {
         et = get_time();
-        /* Print the result */
         fprintf(stdout, "Done!\n");
         fprintf(stdout, "Elapsed time: %lf (sec)\n", et - st);
         fprintf(stdout, "Throughput: %lf (samples/sec)\n\n", 
                 num_samples / (et - st));
     }
 
-    ////////////////////////////////////////////////////////////////////
-    // FINALIZATION                                                   //
-    ////////////////////////////////////////////////////////////////////
-
     if (mpi_rank == 0) {
-        /* Save outputs */
         fprintf(stdout, "Saving outputs to %s...", output_file.c_str());
         std::ofstream outfile(output_file, std::ios::binary);
         write_int32(outfile, num_samples);
@@ -265,14 +242,12 @@ int main(int argc, char* argv[]) {
             std::cout << "=" << std::string(58, '=') << std::endl;
             std::cout << std::endl;
         
-            // Read answer file header
             int32_t ans_num_samples = read_int32(ansfile);
             int32_t ans_vocab_size = read_int32(ansfile);
         
-            // Reopen outputs.bin to read for comparison
             std::ifstream outfile_read(output_file, std::ios::binary);
             int32_t out_num_samples = read_int32(outfile_read);
-            (void)read_int32(outfile_read); // out_vocab_size - not used
+            (void)read_int32(outfile_read);
         
             int num_compare = std::min(num_samples, std::min(ans_num_samples, out_num_samples));
             std::cout << "Comparing " << num_compare << " samples..." << std::endl;
@@ -291,7 +266,6 @@ int main(int argc, char* argv[]) {
                 std::vector<float> output_logits(VOCAB_SIZE);
                 std::vector<float> answer_logits(VOCAB_SIZE);
                 
-                // Read logits from both files
                 for (size_t i = 0; i < VOCAB_SIZE; i++) {
                     output_logits[i] = read_float(outfile_read);
                 }
@@ -300,11 +274,10 @@ int main(int argc, char* argv[]) {
                     if (i < static_cast<int32_t>(VOCAB_SIZE)) {
                         answer_logits[i] = read_float(ansfile);
                     } else {
-                        read_float(ansfile); // Skip extra values
+                        read_float(ansfile);
                     }
                 }
                 
-                // Compare values
                 for (size_t i = 0; i < VOCAB_SIZE; i++) {
                     float diff = std::abs(output_logits[i] - answer_logits[i]);
                     total_values++;
@@ -319,7 +292,6 @@ int main(int argc, char* argv[]) {
                     }
                 }
                 
-                // Check top-1 prediction
                 int top1_output = std::max_element(output_logits.begin(), output_logits.end()) - output_logits.begin();
                 int top1_answer = std::max_element(answer_logits.begin(), answer_logits.end()) - answer_logits.begin();
                 
@@ -333,12 +305,10 @@ int main(int argc, char* argv[]) {
             
             std::cout << std::endl;
             
-            // Print top-1 accuracy
             float top1_accuracy = (float)top1_matches / num_compare * 100.0f;
             std::cout << "Top-1 Prediction Accuracy: " << top1_accuracy << "% " 
                       << "(" << top1_matches << "/" << num_compare << ")" << std::endl;
             
-            // Final verdict
             if (mismatches == 0) {
                 fprintf(stdout, "VALID\n");
             } else {
@@ -355,12 +325,10 @@ int main(int argc, char* argv[]) {
             }
         }
 
-    // Free pinned memory on all ranks
     CHECK_CUDA(cudaFreeHost(inputs));
     CHECK_CUDA(cudaFreeHost(outputs));
     }
 
-    /* MPI Finalization */
     MPI_Finalize();
     return 0;
 }

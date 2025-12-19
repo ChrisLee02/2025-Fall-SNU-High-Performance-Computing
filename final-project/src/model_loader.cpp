@@ -19,7 +19,6 @@ void ModelLoader::load_index() {
         throw std::runtime_error("Cannot open model file: " + model_file_);
     }
     
-    // Read number of tensors
     uint32_t num_tensors;
     file.read(reinterpret_cast<char*>(&num_tensors), sizeof(uint32_t));
     if (mpi_rank == 0) {
@@ -27,22 +26,18 @@ void ModelLoader::load_index() {
         std::cout << "  Number of tensors: " << num_tensors << std::endl;
     }
     
-    // Read index for each tensor
     for (uint32_t i = 0; i < num_tensors; i++) {
         TensorInfo info;
         
-        // Read name length and name
         uint32_t name_len;
         file.read(reinterpret_cast<char*>(&name_len), sizeof(uint32_t));
         std::vector<char> name_buf(name_len);
         file.read(name_buf.data(), name_len);
         info.name = std::string(name_buf.begin(), name_buf.end());
         
-        // Read number of dimensions
         uint32_t ndim;
         file.read(reinterpret_cast<char*>(&ndim), sizeof(uint32_t));
         
-        // Read shape
         info.shape.resize(ndim);
         for (uint32_t j = 0; j < ndim; j++) {
             uint32_t dim;
@@ -50,7 +45,6 @@ void ModelLoader::load_index() {
             info.shape[j] = dim;
         }
         
-        // Read offset and size
         file.read(reinterpret_cast<char*>(&info.offset), sizeof(uint64_t));
         file.read(reinterpret_cast<char*>(&info.size), sizeof(uint64_t));
         
@@ -71,10 +65,8 @@ Tensor ModelLoader::load_tensor(const std::string& name, int device_id) {
     
     const TensorInfo& info = it->second;
     
-    // Create tensor with shape
     Tensor tensor(info.shape, device_id);
     
-    // Open file and seek to tensor data
     std::ifstream file(model_file_, std::ios::binary);
     if (!file.is_open()) {
         throw std::runtime_error("Cannot open model file: " + model_file_);

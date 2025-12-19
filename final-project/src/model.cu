@@ -37,7 +37,6 @@ __global__ void embedding_lookup_kernel(const int* ids, const float* embedding,
 
 __global__ void qk_matmul_kernel(const float* q, const float* k, float* scores,
                                  int batch_heads, int seq_len, int head_dim) {
-    // Grid: (seq_len, seq_len, batch_heads)
     int col = blockIdx.x;
     int row = blockIdx.y;
     int bh = blockIdx.z;
@@ -109,7 +108,6 @@ __global__ void build_attention_mask_kernel(const int* ids, float* mask,
     mask[idx] = (tok == 0) ? 0.0f : 1.0f;
 }
 
-// MoE helper kernels (duplicated to keep this TU self-contained)
 __device__ inline float sigmoidf_device(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -256,14 +254,8 @@ __global__ void scatter_reduce_kernel(
 
 } // namespace
 
-// Global model loader (definition)
 std::unique_ptr<ModelLoader> g_model_loader;
 
-// ============================================================================
-// Large Block Implementations - Complex layers and modules
-// ============================================================================
-
-// MLP (Feed-Forward Network) implementation
 MLP::MLP(const std::string& w1_file, const std::string& w2_file, const std::string& w3_file,
          int device_id, bool allocate_buffers)
     : device_id_(device_id), allocate_buffers_(allocate_buffers) {
@@ -298,30 +290,24 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
         exit(EXIT_FAILURE);
     }
     CHECK_CUDA(cudaSetDevice(device_id_));
-    // x: (batch, seq_len, hidden_size)
-    // w1: (intermediate_size, hidden_size)
-    // w3: (intermediate_size, hidden_size)
-    // w2: (hidden_size, intermediate_size)
     
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
     size_t intermediate_size = w1_.size(0);
     
-    // Flatten batch and seq_len
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
     Tensor hidden({batch * seq_len, intermediate_size}, hidden_buf_, false, device_id_);
     
     tensor_ops::mlp_fused_gate_up(
         x_flat, 
-        w1_,   // Gate Weights (B_gate)
-        w3_,   // Up Weights (B_up)
+        w1_,   
+        w3_, 
         hidden, 
         stream
     );
     
-    // y = hidden @ w2.T
     Tensor y_flat({batch * seq_len, hidden_size}, y_flat_buf_, false, device_id_);
     tensor_ops::matmul_transposed(hidden, w2_, y_flat, stream);
 
@@ -334,14 +320,11 @@ void MLP::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     y.reshape({batch, seq_len, hidden_size});
 }
 
-// SparseMoeBlock implementation
 SparseMoeBlock::SparseMoeBlock(int layer_idx, int device_id) : device_id_(device_id) {
-    // Load gate weights (router)
     std::stringstream ss;
     ss << "layers." << layer_idx << ".feed_forward.gate.weight";
     gate_ = Tensor::load_from_file(ss.str(), device_id_);
     
-    // Load expert weights
     experts_.reserve(NUM_EXPERTS);
     for (size_t i = 0; i < NUM_EXPERTS; i++) {
         std::stringstream ss_w1, ss_w2, ss_w3;
@@ -372,7 +355,6 @@ SparseMoeBlock::SparseMoeBlock(int layer_idx, int device_id) : device_id_(device
                                cudaMemcpyHostToDevice, 0));
     CHECK_CUDA(cudaStreamSynchronize(0));
     
-    // Load expert bias if used
     if (USE_EXPERT_BIAS) {
         std::stringstream ss_bias;
         ss_bias << "layers." << layer_idx << ".feed_forward.expert_bias";
@@ -435,7 +417,7 @@ SparseMoeBlock::~SparseMoeBlock() {
 
 void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(device_id_));
-    // x: (batch, seq_len, hidden_size)
+
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
@@ -444,7 +426,6 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
    
     int topk_total = num_tokens * NUM_EXPERTS_PER_TOK;
     
-    // Flatten
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
     Tensor router_logits_view({batch * seq_len, NUM_EXPERTS}, router_logits_buf_, false, device_id_);
@@ -539,7 +520,6 @@ void SparseMoeBlock::forward(const Tensor& x, Tensor& y, Tensor& router_logits, 
     }
 }
 
-// Attention implementation
 Attention::Attention(int layer_idx, int device_id) : layer_idx_(layer_idx), device_id_(device_id) {
     std::stringstream ss_q, ss_k, ss_v, ss_o, ss_q_ln, ss_k_ln;
     ss_q << "layers." << layer_idx << ".self_attn.q_proj.weight";
@@ -658,19 +638,17 @@ __global__ void split_qkv_kernel(
 void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                        const Tensor* attention_mask, Tensor& output, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(device_id_));
-    // x: (batch, seq_len, hidden_size)
+
     size_t batch = x.size(0);
     size_t seq_len = x.size(1);
     size_t hidden_size = x.size(2);
     
-    // Flatten
     Tensor x_flat = x.view({batch * seq_len, hidden_size});
     
     const size_t q_dim  = NUM_ATTENTION_HEADS * HEAD_DIM;
     const size_t kv_dim = NUM_KEY_VALUE_HEADS * HEAD_DIM;
     const size_t qkv_dim = q_dim + 2 * kv_dim;
 
-    // (B*S, qkv_dim)
     Tensor qkv_proj_out(
         {batch * seq_len, qkv_dim},
         qkv_proj_out_buf_,
@@ -788,7 +766,6 @@ void Attention::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
     output.reshape({batch, seq_len, hidden_size});
 }
 
-// ShortConv implementation
 ShortConv::ShortConv(int layer_idx, int device_id) : layer_idx_(layer_idx), device_id_(device_id) {
     std::stringstream ss_conv, ss_in, ss_out;
     ss_conv << "layers." << layer_idx << ".conv.conv.weight";
@@ -799,7 +776,6 @@ ShortConv::ShortConv(int layer_idx, int device_id) : layer_idx_(layer_idx), devi
     in_proj_weight_ = Tensor::load_from_file(ss_in.str(), device_id_);
     out_proj_weight_ = Tensor::load_from_file(ss_out.str(), device_id_);
     
-    // Load biases if they exist
     if (USE_CONV_BIAS) {
         std::stringstream ss_conv_bias, ss_in_bias, ss_out_bias;
         ss_conv_bias << "layers." << layer_idx << ".conv.conv.bias";
@@ -910,11 +886,9 @@ void ShortConv::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     y.reshape({batch, seq_len, hidden_size});
 }
 
-// DecoderLayer implementation
 DecoderLayer::DecoderLayer(int layer_idx, bool is_attention_layer, int device_id)
     : device_id_(device_id), layer_idx_(layer_idx), is_attention_layer_(is_attention_layer) {
     
-    // Load normalization layers
     std::stringstream ss_norm1, ss_norm2;
     ss_norm1 << "layers." << layer_idx << ".operator_norm.weight";
     ss_norm2 << "layers." << layer_idx << ".ffn_norm.weight";
@@ -922,18 +896,15 @@ DecoderLayer::DecoderLayer(int layer_idx, bool is_attention_layer, int device_id
     input_layernorm_ = std::make_unique<RMSNorm>(ss_norm1.str(), device_id_);
     post_attention_layernorm_ = std::make_unique<RMSNorm>(ss_norm2.str(), device_id_);
     
-    // Load attention or conv
     if (is_attention_layer) {
         self_attn_ = std::make_unique<Attention>(layer_idx, device_id_);
     } else {
         short_conv_ = std::make_unique<ShortConv>(layer_idx, device_id_);
     }
     
-    // Load MoE block (only for layers >= num_dense_layers, first layers are dense)
     if (static_cast<size_t>(layer_idx) >= NUM_DENSE_LAYERS) {
         moe_block_ = std::make_unique<SparseMoeBlock>(layer_idx, device_id_);
     } else {
-        // Dense layer - load simple MLP
         std::stringstream ss_w1, ss_w2, ss_w3;
         ss_w1 << "layers." << layer_idx << ".feed_forward.w1.weight";
         ss_w2 << "layers." << layer_idx << ".feed_forward.w2.weight";
@@ -965,11 +936,9 @@ DecoderLayer::~DecoderLayer() {
 void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin,
                           const Tensor* attention_mask, Tensor& output, cudaStream_t stream) {
     CHECK_CUDA(cudaSetDevice(device_id_));
-    // Input norm
     Tensor normed_input(x.shape(), normed_input_buf_, false, device_id_);
     input_layernorm_->forward(x, normed_input, stream);
     
-    // Attention or Conv
     Tensor attn_output(x.shape(), attn_output_buf_, false, device_id_);
     if (is_attention_layer_) {
         self_attn_->forward(normed_input, cos, sin, attention_mask, attn_output, stream);
@@ -977,33 +946,23 @@ void DecoderLayer::forward(const Tensor& x, const Tensor& cos, const Tensor& sin
         short_conv_->forward(normed_input, attn_output, stream);
     }
     
-    // Residual connection
     Tensor hidden_states(x.shape(), hidden_states_buf_, false, device_id_);
     tensor_ops::add(x, attn_output, hidden_states, stream);
     
-    // Post attention norm
     Tensor normed_hidden(x.shape(), normed_hidden_buf_, false, device_id_);
     post_attention_layernorm_->forward(hidden_states, normed_hidden, stream);
     
-    // MoE block or dense MLP
     Tensor ffn_output(x.shape(), ffn_output_buf_, false, device_id_);
     if (moe_block_) {
-        // MoE layer (layers >= 2)
         Tensor router_logits({normed_hidden.size(0) * normed_hidden.size(1), NUM_EXPERTS},
                              router_logits_buf_, false, device_id_);
         moe_block_->forward(normed_hidden, ffn_output, router_logits, stream);
     } else {
-        // Dense layer (layers 0-1)
         dense_mlp_->forward(normed_hidden, ffn_output, stream);
     }
     
-    // Residual connection
     tensor_ops::add(hidden_states, ffn_output, output, stream);
 }
-
-// ============================================================================
-// LFM2Model Implementation - Complete model
-// ============================================================================
 
 LFM2Model::LFM2Model(const std::string& model_file, int mpi_rank) {
     mpi_rank_ = mpi_rank;

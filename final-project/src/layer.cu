@@ -119,9 +119,9 @@ __global__ void rms_norm_kernel(const float* x, const float* weight, float* y,
 __global__ void rope_kernel(float* q, const float* cos, const float* sin,
                             size_t batch, size_t heads, size_t seq, size_t head_dim) {
     size_t half_dim = head_dim >> 1;
-    size_t s = blockIdx.x;      // sequence dimension
-    size_t h = blockIdx.y;      // head dimension
-    size_t b = blockIdx.z;      // batch dimension
+    size_t s = blockIdx.x;
+    size_t h = blockIdx.y;
+    size_t b = blockIdx.z;
 
     for (size_t d = threadIdx.x; d < half_dim; d += blockDim.x) {
         size_t base = ((b * heads + h) * seq + s) * head_dim;
@@ -1190,14 +1190,7 @@ __global__ void fused_short_conv_kernel(
 
 } // namespace
 
-
-
-// ============================================================================
-// Tensor Operations - Basic operations on tensors
-// ============================================================================
-
 namespace tensor_ops {
-
 
 constexpr int GEMM_TM = 64;
 constexpr int GEMM_TN = 128;
@@ -1349,7 +1342,6 @@ void run_fused_short_conv(const Tensor& in_proj,
     CHECK_CUDA(cudaGetLastError());
 }
 
-// Element-wise operations
 void add(const Tensor& a, const Tensor& b, Tensor& c, cudaStream_t stream) {
     size_t n = a.size();
     int blocks = (n + BLOCK - 1) / BLOCK;
@@ -1382,7 +1374,6 @@ void mul_scalar(const Tensor& a, float b, Tensor& c, cudaStream_t stream) {
     CHECK_CUDA(cudaGetLastError());
 }
 
-// Activation functions
 void sigmoid(const Tensor& x, Tensor& y, cudaStream_t stream) {
     size_t n = x.size();
     int blocks = (n + BLOCK - 1) / BLOCK;
@@ -1401,7 +1392,6 @@ void silu(const Tensor& x, Tensor& y, cudaStream_t stream) {
 
 void softmax(const Tensor& x, Tensor& y, int dim, cudaStream_t stream) {
     (void)dim;
-    // For simplicity, assume dim=-1 (last dimension)
     size_t outer_size = 1;
     for (size_t i = 0; i < x.ndim() - 1; i++) {
         outer_size *= x.size(i);
@@ -1416,7 +1406,6 @@ void softmax(const Tensor& x, Tensor& y, int dim, cudaStream_t stream) {
     CHECK_CUDA(cudaGetLastError());
 }
 
-// Normalization
 void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y, cudaStream_t stream) {
     size_t outer_size = 1;
     for (size_t i = 0; i < x.ndim() - 1; i++) {
@@ -1432,7 +1421,6 @@ void rms_norm(const Tensor& x, const Tensor& weight, float eps, Tensor& y, cudaS
     CHECK_CUDA(cudaGetLastError());
 }
 
-// RoPE operations
 void compute_rope_embeddings(size_t head_dim, size_t max_seq_len, float theta,
                              Tensor& cos, Tensor& sin, cudaStream_t stream) {
     std::vector<float> inv_freq_host(head_dim / 2);
@@ -1456,14 +1444,7 @@ void compute_rope_embeddings(size_t head_dim, size_t max_seq_len, float theta,
     CHECK_CUDA(cudaStreamSynchronize(stream));
 }
 
-void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor& sin, cudaStream_t stream) {
-    // q: (batch, num_q_heads, seq_len, head_dim)
-    // k: (batch, num_kv_heads, seq_len, head_dim)
-    // cos, sin: (seq_len, head_dim)
-    // 
-    // Apply rotation: q_embed = (q * cos) + (rotate_half(q) * sin)
-    // rotate_half: concat([-x2, x1]) where x1=x[..., :head_dim/2], x2=x[..., head_dim/2:]
-    
+void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor& sin, cudaStream_t stream) {    
     size_t batch = q.size(0);
     size_t num_q_heads = q.size(1);
     size_t num_kv_heads = k.size(1);
@@ -1481,7 +1462,6 @@ void apply_rotary_pos_emb(Tensor& q, Tensor& k, const Tensor& cos, const Tensor&
     CHECK_CUDA(cudaGetLastError());
 }
 
-// Grouped Query Attention operations
 void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y, cudaStream_t stream) {
     if (n_rep == 1) {
         CHECK_CUDA(cudaSetDevice(x.device_id()));
@@ -1490,8 +1470,6 @@ void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y, cudaStream_t stream) {
         return;
     }
     
-    // x: (batch, num_kv_heads, seq_len, head_dim)
-    // y: (batch, num_kv_heads * n_rep, seq_len, head_dim)
     size_t batch = x.size(0);
     size_t num_kv_heads = x.size(1);
     size_t seq_len = x.size(2);
@@ -1510,13 +1488,7 @@ void repeat_kv(const Tensor& x, size_t n_rep, Tensor& y, cudaStream_t stream) {
     CHECK_CUDA(cudaGetLastError());
 }
 
-// Convolution operations
 void causal_conv1d(const Tensor& x, const Tensor& weight, const Tensor* bias, Tensor& y, cudaStream_t stream) {
-    // x: (batch, channels, seq_len) - Conv1d format
-    // weight: (channels, 1, kernel_size) - grouped conv weights
-    // bias: (channels) [optional]
-    // y: (batch, channels, seq_len)
-    
     size_t batch = x.size(0);
     size_t channels = x.size(1);
     size_t seq_len = x.size(2);
@@ -1556,11 +1528,6 @@ void transpose_bshd_to_bhsd(const Tensor& src, Tensor& dst, cudaStream_t stream)
 
 } // namespace tensor_ops
 
-// ============================================================================
-// Layer Implementations - Small building blocks
-// ============================================================================
-
-// RMSNorm implementation
 RMSNorm::RMSNorm(const std::string& weight_file, int device_id) : device_id_(device_id) {
     weight_ = Tensor::load_from_file(weight_file, device_id_);
 }
@@ -1570,7 +1537,6 @@ void RMSNorm::forward(const Tensor& x, Tensor& y, cudaStream_t stream) {
     tensor_ops::rms_norm(x, weight_, RMS_NORM_EPS, y, stream);
 }
 
-// RotaryEmbedding implementation
 RotaryEmbedding::RotaryEmbedding(int device_id) : device_id_(device_id), max_seq_len_(MAX_POSITION_EMBEDDINGS) {
     cos_cached_ = Tensor({max_seq_len_, HEAD_DIM}, device_id_);
     sin_cached_ = Tensor({max_seq_len_, HEAD_DIM}, device_id_);
